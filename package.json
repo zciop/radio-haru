@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Radio Haru (하루) — a late-night radio DJ who remembers you. Twilio Conversation Relay (TwiML + WebSocket) server with a persona, memory store, promises, song clips and 3-stage silence recovery.",
+  "description": "Radio Haru (하루) — a late-night radio DJ who remembers you. Twilio Conversation Relay (TwiML + WebSocket) server with a persona, Memory Permission (ask before remembering, immediate forget), memory store, promises, song clips, 4-stage silence recovery (1→2→3→4) and a 300-second call safety cap.",
   "license": "MIT",
   "engines": {
     "node": ">=22"

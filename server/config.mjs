@@ -20,6 +20,12 @@ function stripProto(domain) {
     .replace(/\/+$/, '')
 }
 
+function parseSeconds(raw, fallback) {
+  if (raw == null || raw === '') return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+
 export function loadConfig(env = process.env) {
   const publicDomain = stripProto(env.TWILIO_VOICE_PUBLIC_DOMAIN || env.PUBLIC_DOMAIN || '')
   return {
@@ -52,5 +58,9 @@ export function loadConfig(env = process.env) {
     speechTimeout: env.HARU_SPEECH_TIMEOUT || '1800',
     // Recovery timings in ms: [after speech, stage1, stage2, stage3]
     silenceDelays: parseDelays(env.SILENCE_DELAYS_MS),
+    // Call time safety cap in seconds: a soft wrap-up line at softWrapSeconds,
+    // a warm close + { type: 'end' } at maxCallSeconds. 0 disables the cap.
+    maxCallSeconds: parseSeconds(env.MAX_CALL_SECONDS, 300),
+    softWrapSeconds: parseSeconds(env.SOFT_WRAP_SECONDS, 240),
   }
 }

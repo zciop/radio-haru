@@ -46,7 +46,7 @@ test('helper parsers: extractPromise, detectDueOn, detectMood', () => {
   assert.equal(detectMood('따뜻한 위로가 되는 노래'), 'hopeful')
 })
 
-test('first call: introduces Haru; rough day is saved as observation; call summary saved at end', async () => {
+test('first call: introduces Haru; rough day is saved as observation after consent; call summary saved at end', async () => {
   const { dir, store, dj } = setup()
   try {
     const open = dj.openCall({ callerId: '+15550000001', lang: 'ko' })
@@ -54,6 +54,11 @@ test('first call: introduces Haru; rough day is saved as observation; call summa
 
     const r1 = await collect(dj.stream({ callerId: '+15550000001', text: '화요일이 힘들었어요', lang: 'ko' }))
     assert.match(r1.text, /힘드셨겠어요/)
+    // Memory Permission: the observation is held — nothing is stored until the caller agrees.
+    assert.match(r1.text, /기억해 둘까요/)
+    assert.ok(!store.getMemory('+15550000001').observations.some((o) => o.includes('화요일')))
+    const r1b = await collect(dj.stream({ callerId: '+15550000001', text: '네', lang: 'ko' }))
+    assert.match(r1b.text, /기억해 둘게요/)
     assert.ok(store.getMemory('+15550000001').observations.some((o) => o.includes('화요일')))
 
     const r2 = await collect(dj.stream({ callerId: '+15550000001', text: '신나는 노래 듣고 싶어요', lang: 'ko' }))
@@ -72,17 +77,23 @@ test('first call: introduces Haru; rough day is saved as observation; call summa
   }
 })
 
-test('promise is saved on call #1 and call #2 opens by asking about it', async () => {
+test('promise is asked with Memory Permission, saved after 네, and call #2 opens by asking about it', async () => {
   const { dir, store, dj } = setup()
   try {
     dj.openCall({ callerId: '+15550000002', lang: 'ko' })
-    const r = await collect(dj.stream({ callerId: '+15550000002', text: '금요일에 산책할게요', lang: 'ko' }))
-    assert.match(r.text, /금요일에 산책하기/)
+    const ask = await collect(dj.stream({ callerId: '+15550000002', text: '금요일에 산책할게요', lang: 'ko' }))
+    assert.match(ask.text, /금요일에 산책하기/)
+    assert.match(ask.text, /기억해 둘까요/)
+    assert.equal(store.getOpenPromise('+15550000002'), null)
+    assert.deepEqual(store.getMemory('+15550000002').observations, [])
+
+    const r = await collect(dj.stream({ callerId: '+15550000002', text: '네', lang: 'ko' }))
     assert.match(r.text, /기억하고 있을게요/)
     assert.ok(r.meta.toolCalls.includes('save_promise'))
     const saved = store.getOpenPromise('+15550000002')
     assert.equal(saved.text, '금요일에 산책하기')
     assert.equal(saved.due_on, '2026-12-18')
+    assert.equal(saved.consent, 'granted')
     dj.endCall('+15550000002')
 
     // Second call, same caller
@@ -109,13 +120,17 @@ test('memory question recalls what the caller said last time', async () => {
   }
 })
 
-test('English caller gets English greeting and replies', async () => {
-  const { dir, dj } = setup()
+test('English caller gets English greeting, the English permission question, and replies', async () => {
+  const { dir, store, dj } = setup()
   try {
     const open = dj.openCall({ callerId: '+15550000004', lang: 'en' })
     assert.match(open.text, /this is Haru/i)
-    const r = await collect(dj.stream({ callerId: '+15550000004', text: 'I will take a walk on Friday', lang: 'en' }))
+    const ask = await collect(dj.stream({ callerId: '+15550000004', text: 'I will take a walk on Friday', lang: 'en' }))
+    assert.match(ask.text, /remember that/i)
+    assert.equal(store.getOpenPromise('+15550000004'), null)
+    const r = await collect(dj.stream({ callerId: '+15550000004', text: 'Yes', lang: 'en' }))
     assert.match(r.text, /keep that/i)
+    assert.equal(store.getOpenPromise('+15550000004').text, 'take a walk on Friday')
     dj.endCall('+15550000004')
   } finally {
     rmSync(dir, { recursive: true, force: true })

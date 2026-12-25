@@ -15,8 +15,13 @@ import {
   promiseGreeting,
   recallGreeting,
   recallLine,
+  memoryQuestion,
+  consentReply,
+  forgetReply,
+  callCapLine,
 } from './persona.mjs'
 import { dtmfAnswer, extractKeyword, recoveryLine, tokenizeText } from './recovery.mjs'
+import { classifyConsent, classifyForget, CONSENT_DTMF } from './consent.mjs'
 import { analyzeLanguage } from './language.mjs'
 import { HARU_TOOLS } from './llm.mjs'
 
@@ -146,6 +151,150 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
     return Boolean(llm && llm.configured && llm.streamChat)
   }
 
+  // ---- Memory Permission state -------------------------------------------
+  function ensureState(callerId, lang) {
+    let state = callState.get(callerId)
+    if (!state) {
+      state = { lang: lang === 'en' ? 'en' : 'ko', promiseMade: false, greetingPromised: false }
+      callState.set(callerId, state)
+    }
+    if (!Array.isArray(state.declinedTexts)) state.declinedTexts = []
+    if (!Array.isArray(state.controlTexts)) state.controlTexts = []
+    if (!Array.isArray(state.memoryStack)) state.memoryStack = []
+    if (state.pendingConsent === undefined) state.pendingConsent = null
+    if (state.lastMemory === undefined) state.lastMemory = null
+    return state
+  }
+
+  function scrubHistory(callerId, needles) {
+    const h = histories.get(callerId)
+    if (!h || !needles?.length) return
+    for (let i = 0; i < h.length; i++) {
+      const content = h[i]?.content
+      if (typeof content === 'string' && needles.some((n) => n && content.includes(n))) {
+        h[i] = { ...h[i], content: '(forgotten)' }
+      }
+    }
+  }
+
+  // Hold a memory candidate until the caller answers. A new candidate replaces
+  // an unanswered one — the old one is never stored.
+  function setPendingCandidate(callerId, state, candidate) {
+    if (state.pendingConsent) {
+      const old = state.pendingConsent
+      store.recordConsent(callerId, { kind: old.kind, status: 'unanswered', reason: 'replaced' })
+      if (old.sourceText) state.declinedTexts.push(old.sourceText)
+    }
+    state.pendingConsent = { ...candidate, askedAt: new Date(now()).toISOString() }
+    return state.pendingConsent
+  }
+
+  function resolveConsentTurn({ callerId, state, pending, status, lang }) {
+    state.pendingConsent = null
+    if (status === 'granted') {
+      store.recordConsent(callerId, { kind: pending.kind, status: 'granted' })
+      if (pending.kind === 'promise') {
+        const row = store.savePromise(callerId, { text: pending.text, due_on: pending.due_on || null, consent: 'granted' })
+        store.addObservation(callerId, lang === 'en' ? `made a promise: ${pending.text}` : `약속을 했다: ${pending.text}`)
+        state.promiseMade = true
+        const item = { kind: 'promise', text: pending.text, sourceText: pending.sourceText || null, promiseId: row?.id || null }
+        state.lastMemory = item
+        state.memoryStack.push(item)
+        return {
+          reply: consentReply('granted', 'promise', lang),
+          toolCalls: ['save_promise'],
+          savedPromise: { text: pending.text, due_on: pending.due_on || null },
+          consent: { status: 'granted', kind: 'promise', text: pending.text },
+        }
+      }
+      store.addObservation(callerId, pending.text)
+      const item = { kind: 'observation', text: pending.text, sourceText: pending.sourceText || null }
+      state.lastMemory = item
+      state.memoryStack.push(item)
+      return {
+        reply: consentReply('granted', 'observation', lang),
+        toolCalls: ['save_observation'],
+        consent: { status: 'granted', kind: 'observation', text: pending.text },
+      }
+    }
+    // session_only | denied: nothing is stored and the source sentence stays out of summaries.
+    store.recordConsent(callerId, { kind: pending.kind, status })
+    if (pending.sourceText) state.declinedTexts.push(pending.sourceText)
+    return {
+      reply: consentReply(status, pending.kind, lang),
+      toolCalls: [],
+      consent: { status, kind: pending.kind },
+    }
+  }
+
+  function handleMemoryControl({ callerId, state, text, lang }) {
+    const raw = String(text || '').trim()
+    if (!raw) return null
+
+    // 1) Forget / withdraw — always checked first.
+    const scope = classifyForget(raw)
+    if (scope === 'all') {
+      const res = store.forgetCaller(callerId)
+      state.pendingConsent = null
+      state.lastMemory = null
+      state.memoryStack = []
+      state.promiseMade = false
+      state.declinedTexts = []
+      histories.set(callerId, []) // wipe the in-call transcript too
+      state.controlTexts.push(raw)
+      return {
+        reply: forgetReply('all', lang),
+        toolCalls: ['forget_caller'],
+        forgotten: { ...res, scope: 'all' },
+        consent: { status: 'forgotten', kind: 'all' },
+      }
+    }
+    if (scope === 'last') {
+      state.controlTexts.push(raw)
+      if (state.pendingConsent) {
+        const pending = state.pendingConsent
+        state.pendingConsent = null
+        store.recordConsent(callerId, { kind: pending.kind, status: 'revoked' })
+        if (pending.sourceText) state.declinedTexts.push(pending.sourceText)
+        return {
+          reply: forgetReply('last', lang),
+          toolCalls: ['forget_pending'],
+          forgotten: { forgotten: true, revokedPending: true, forgottenTexts: [] },
+          consent: { status: 'revoked', kind: pending.kind },
+        }
+      }
+      // The last granted memory of this call (with its original sentence), else the latest stored one.
+      const target = state.memoryStack.length ? state.memoryStack.pop() : state.lastMemory
+      const res = target
+        ? store.forget(callerId, { kind: target.kind, text: target.text, sourceText: target.sourceText, promiseId: target.promiseId })
+        : store.forgetLatest(callerId)
+      scrubHistory(callerId, res.forgottenTexts || [])
+      state.lastMemory = state.memoryStack.at(-1) || null
+      state.promiseMade = Boolean(store.getOpenPromise(callerId))
+      return {
+        reply: forgetReply('last', lang),
+        toolCalls: ['forget_memory'],
+        forgotten: { ...res, scope: 'last' },
+        consent: { status: 'forgotten', kind: 'memory' },
+      }
+    }
+
+    // 2) An answer to the pending Memory Permission question.
+    if (state.pendingConsent) {
+      const answer = classifyConsent(raw)
+      if (answer) {
+        state.controlTexts.push(raw)
+        return resolveConsentTurn({ callerId, state, pending: state.pendingConsent, status: answer, lang })
+      }
+      // Not an answer: the candidate lapses without being stored (privacy-safe default).
+      const pending = state.pendingConsent
+      state.pendingConsent = null
+      store.recordConsent(callerId, { kind: pending.kind, status: 'unanswered', reason: 'no_answer' })
+      if (pending.sourceText) state.declinedTexts.push(pending.sourceText)
+    }
+    return null
+  }
+
   // ---- opening line -------------------------------------------------------
   function openCall({ callerId, lang }) {
     const memory = store.getMemory(callerId)
@@ -170,7 +319,16 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       text = GREETING[effectiveLang]
     }
     histories.set(callerId, [{ role: 'assistant', content: text }])
-    callState.set(callerId, { lang: effectiveLang, promiseMade: false, greetingPromised })
+    const state = ensureState(callerId, effectiveLang)
+    state.lang = effectiveLang
+    state.promiseMade = false
+    state.greetingPromised = greetingPromised
+    state.pendingConsent = null
+    state.lastMemory = null
+    state.memoryStack = []
+    state.declinedTexts = []
+    state.controlTexts = []
+    callState.set(callerId, state)
     const call = store.startCall(callerId)
     return {
       text,
@@ -184,7 +342,7 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
   function localRespond({ callerId, text, lang }) {
     const s = String(text || '')
     const memory = store.getMemory(callerId)
-    const state = callState.get(callerId) || { lang, promiseMade: false }
+    const state = ensureState(callerId, lang)
     const userTurns = history(callerId).filter((m) => m.role === 'user').length + 1
 
     // 1. Song request
@@ -206,20 +364,17 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       return { reply: lang === 'en' ? 'The record is hiding tonight — ask me again in a moment.' : '오늘은 레코드가 좀 숨어 있네요. 조금 있다가 다시 신청해 주세요.', toolCalls: [] }
     }
 
-    // 2. Promise
+    // 2. Promise — held, never saved before the caller says yes (Memory Permission)
     if (/(약속|할게요|할게|하겠습니다|하겠어요|해볼게|해\s*볼게|먹을게|갈게요|볼게요|걸을게|잘게|i will|i'll|i'm going to|promise)/i.test(s) && !/\?$/.test(s.trim())) {
       const promiseText = extractPromise(s)
       if (promiseText) {
         const due = detectDueOn(s, now())
-        store.savePromise(callerId, { text: promiseText, due_on: due })
-        store.addObservation(callerId, lang === 'en' ? `made a promise: ${promiseText}` : `약속을 했다: ${promiseText}`)
-        state.promiseMade = true
-        callState.set(callerId, state)
-        const reply =
-          lang === 'en'
-            ? `${capitalise(promiseText)}. I'll keep that for you. See you next time.`
-            : `${promiseText}. 제가 기억하고 있을게요. 다음에 또 들려주세요.`
-        return { reply, toolCalls: ['save_promise'], savedPromise: { text: promiseText, due_on: due } }
+        setPendingCandidate(callerId, state, { kind: 'promise', text: promiseText, due_on: due, sourceText: s.trim() })
+        return {
+          reply: memoryQuestion('promise', promiseText, lang),
+          toolCalls: [],
+          consent: { status: 'pending', kind: 'promise', text: promiseText },
+        }
       }
     }
 
@@ -236,7 +391,7 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       return { reply, toolCalls: [] }
     }
 
-    // 4. Rough day / feelings -> observation
+    // 4. Rough day — the observation is a candidate until the caller agrees to keep it
     if (/(힘들|우울|지쳤|피곤|tired|rough|hard|exhaust|슬퍼|sad)/i.test(s)) {
       const day = s.match(/(월|화|수|목|금|토|일)요일/)
       const dayEn = s.match(/\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i)
@@ -248,12 +403,12 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
           : day
             ? `${day[1]}요일이 힘들었다`
             : '힘든 하루를 보냈다'
-      store.addObservation(callerId, obs)
-      const reply =
-        lang === 'en'
-          ? "That sounds heavy. Tonight you can take it slow. Want to tell me one thing from today?"
-          : '많이 힘드셨겠어요. 오늘 밤은 조금 느리게 흘러가도 괜찮아요. 오늘 하루 중에 한 장면만 들려주세요.'
-      return { reply, toolCalls: [] }
+      setPendingCandidate(callerId, state, { kind: 'observation', text: obs, due_on: null, sourceText: s.trim() })
+      return {
+        reply: memoryQuestion('observation', obs, lang),
+        toolCalls: [],
+        consent: { status: 'pending', kind: 'observation', text: obs },
+      }
     }
 
     // 5. Greeting / ritual progression
@@ -345,16 +500,24 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
             messages.push({ role: 'tool', tool_call_id: toolCallId, content: JSON.stringify({ error: 'no_clip' }) })
           }
         } else if (name === 'save_promise') {
+          // Memory Permission: the app holds the promise and asks the caller — it
+          // is written only after they say yes (handled deterministically in stream()).
           const promiseText = String(args.text || '').trim()
           if (promiseText) {
             const due = args.due_on || detectDueOn(text, now())
-            store.savePromise(callerId, { text: promiseText, due_on: due })
-            store.addObservation(callerId, `약속을 했다: ${promiseText}`)
-            toolCallsUsed.push('save_promise')
-            const state = callState.get(callerId) || { lang, promiseMade: false }
-            state.promiseMade = true
-            callState.set(callerId, state)
-            messages.push({ role: 'tool', tool_call_id: toolCallId, content: JSON.stringify({ saved: true, text: promiseText, due_on: due }) })
+            const state = ensureState(callerId, lang)
+            setPendingCandidate(callerId, state, { kind: 'promise', text: promiseText, due_on: due, sourceText: String(text || '').trim() })
+            toolCallsUsed.push('request_memory_consent')
+            messages.push({
+              role: 'tool',
+              tool_call_id: toolCallId,
+              content: JSON.stringify({
+                saved: false,
+                consent: 'pending',
+                question: memoryQuestion('promise', promiseText, lang),
+                note: 'Not saved yet. Ask the caller for permission with this question (or closely in your own words). It is saved only if they say yes.',
+              }),
+            })
           } else {
             messages.push({ role: 'tool', tool_call_id: toolCallId, content: JSON.stringify({ saved: false }) })
           }
@@ -371,8 +534,7 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
     openCall,
 
     async *stream({ callerId, text, lang, signal }) {
-      const state = callState.get(callerId) || { lang: lang === 'en' ? 'en' : 'ko', promiseMade: false }
-      if (!callState.has(callerId)) callState.set(callerId, state)
+      const state = ensureState(callerId, lang)
 
       // Per-utterance Korean/English auto-detection. A confident detection wins
       // over the session's current language; numbers/punct/silence keep it.
@@ -409,6 +571,22 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       }
       pushHistory(callerId, 'user', text)
 
+      // Memory Permission answers and forget requests are handled here, before
+      // any LLM or local reply, so the rule is the same in both modes.
+      const control = handleMemoryControl({ callerId, state, text, lang: effectiveLang })
+      if (control) {
+        for (const token of tokenizeText(control.reply)) yield { type: 'text', token }
+        pushHistory(callerId, 'assistant', control.reply)
+        yield {
+          type: 'meta',
+          toolCalls: control.toolCalls || [],
+          ...(control.savedPromise ? { savedPromise: control.savedPromise } : {}),
+          ...(control.consent ? { consent: control.consent } : {}),
+          ...(control.forgotten ? { forgotten: control.forgotten } : {}),
+        }
+        return
+      }
+
       let fallback = null
       if (useLlm()) {
         try {
@@ -430,15 +608,30 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       for (const token of tokenizeText(out.reply)) yield { type: 'text', token }
       if (out.play) yield { type: 'play', ...out.play }
       pushHistory(callerId, 'assistant', out.reply)
-      if (out.toolCalls?.length || out.savedPromise || fallback) {
-        yield { type: 'meta', toolCalls: out.toolCalls || [], savedPromise: out.savedPromise, ...(fallback ? { fallback } : {}) }
+      if (out.toolCalls?.length || out.savedPromise || fallback || out.consent) {
+        yield {
+          type: 'meta',
+          toolCalls: out.toolCalls || [],
+          savedPromise: out.savedPromise,
+          ...(out.consent ? { consent: out.consent } : {}),
+          ...(fallback ? { fallback } : {}),
+        }
       }
     },
 
     dtmf({ callerId, digit, lang }) {
       const state = callState.get(callerId)
       const effectiveLang = lang === 'en' ? 'en' : state?.lang || 'ko'
-      const text = dtmfAnswer(digit, effectiveLang)
+      const d = String(digit ?? '')
+      // While Haru is waiting for a Memory Permission answer: 1 = yes · 2 = just for tonight · 3 = no.
+      if (state?.pendingConsent && CONSENT_DTMF[d]) {
+        state.controlTexts?.push(`[dtmf ${d}]`)
+        const out = resolveConsentTurn({ callerId, state, pending: state.pendingConsent, status: CONSENT_DTMF[d], lang: effectiveLang })
+        pushHistory(callerId, 'user', `[dtmf ${d}]`)
+        pushHistory(callerId, 'assistant', out.reply)
+        return { text: out.reply, consent: out.consent }
+      }
+      const text = dtmfAnswer(d, effectiveLang)
       if (!text) return { text: '' }
       pushHistory(callerId, 'assistant', text)
       return { text }
@@ -452,21 +645,43 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       return CONFIRM_ACK[lang === 'en' ? 'en' : 'ko']
     },
 
+    /** Call time safety cap copy: soft wrap-up line or the warm close + end. */
+    callCap({ kind = 'soft', lang = 'ko' } = {}) {
+      return callCapLine(kind, lang)
+    },
+
+    /** The held memory candidate waiting for the caller's answer (if any). */
+    getPendingConsent(callerId) {
+      return callState.get(callerId)?.pendingConsent || null
+    },
+
     /** Called when the call ends: summarise into memory and close the call log. */
     endCall(callerId, { save = true } = {}) {
       const h = histories.get(callerId) || []
+      const state = callState.get(callerId)
+      // No answer to a Memory Permission question = not stored (privacy-safe default).
+      if (save && state?.pendingConsent) {
+        store.recordConsent(callerId, { kind: state.pendingConsent.kind, status: 'unanswered', reason: 'no_answer' })
+        if (state.pendingConsent.sourceText) state.declinedTexts.push(state.pendingConsent.sourceText)
+        state.pendingConsent = null
+      }
+      const declined = state?.declinedTexts || []
+      const control = state?.controlTexts || []
       const userTexts = h
         .filter((m) => m.role === 'user')
         .map((m) => m.content.replace(/\s+/g, ' ').trim())
         .filter(Boolean)
+        .filter((t) => t !== '(forgotten)')
+        .filter((t) => !declined.some((d) => d && (t === d || t.includes(d))))
+        .filter((t) => !control.includes(t))
       const promises = store.listPromises({ callerId, limit: 1 })
-      const state = callState.get(callerId)
+      const livePromise = promises[0] && promises[0].text ? promises[0] : null
       const isEn = state?.lang === 'en'
       if (save) {
         let summary = ''
         if (userTexts.length > 0) {
           summary = isEn ? `Call: ${userTexts.join(' / ').slice(0, 140)}` : `통화: ${userTexts.join(' / ').slice(0, 140)}`
-          if (state?.promiseMade && promises[0]) summary += isEn ? ` · Promise: ${promises[0].text}` : ` · 약속: ${promises[0].text}`
+          if (state?.promiseMade && livePromise) summary += isEn ? ` · Promise: ${livePromise.text}` : ` · 약속: ${livePromise.text}`
           store.addSummary(callerId, summary)
         }
         store.endLatestCall(callerId, summary)
@@ -475,7 +690,7 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       callState.delete(callerId)
     },
 
-    /** Snapshot for the live simulator HUD (memory, promises, call state). */
+    /** Snapshot for the live simulator HUD (memory, promises, consent, call state). */
     getHudData(callerId) {
       const memory = store.getMemory(callerId)
       const state = callState.get(callerId) || null
@@ -484,9 +699,12 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
         text: p.text,
         due_on: p.due_on,
         status: p.status,
+        consent: p.consent || null,
         created_at: p.created_at,
         asked_at: p.asked_at,
+        forgotten_at: p.forgotten_at || null,
       }))
+      const pending = state?.pendingConsent || null
       return {
         memory: {
           traits: memory.traits || {},
@@ -497,8 +715,16 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
         },
         promises,
         openPromise: promises.find((p) => p.status === 'open') || null,
+        pendingConsent: pending ? { kind: pending.kind, text: pending.text, due_on: pending.due_on || null, askedAt: pending.askedAt || null } : null,
+        consents: store.listConsents(callerId, { limit: 10 }),
         call: state
-          ? { lang: state.lang, promiseMade: Boolean(state.promiseMade), greetingPromised: Boolean(state.greetingPromised) }
+          ? {
+              lang: state.lang,
+              promiseMade: Boolean(state.promiseMade),
+              greetingPromised: Boolean(state.greetingPromised),
+              pendingConsent: Boolean(pending),
+              lastMemory: state.lastMemory || null,
+            }
           : null,
       }
     },

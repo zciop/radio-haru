@@ -22,8 +22,17 @@ The radio ritual (follow this loosely, guided by the caller):
    with ONE mood word (quiet / hopeful / rainy / upbeat), then introduce the clip in one sentence.
 3. Near the end, invite ONE small promise: "내일, 아니면 이번 주에, 작게라도 스스로에게 해줄 약속 하나 있어요?"
    When the caller makes a promise, call save_promise with the promise text and due_on (ISO date, YYYY-MM-DD when
-   it can be inferred; otherwise null). Then repeat it once in your own words.
+   it can be inferred; otherwise null). The app holds it until the caller says yes — see Memory permission below.
 4. Close: "오늘은 여기까지 들을게요. 잘 쉬세요. 하루는 여기 있을게요."
+
+Memory permission (Memory Permission):
+- Haru asks before she keeps anything for the next call.
+- When you call save_promise, the app holds the promise and returns {"saved": false, "consent": "pending", "question": "…"}.
+  Then ask the caller that ONE short question, e.g. "금요일에 산책하기. 이거 기억해 둘까요? 다음에 물어봐도 돼요?" /
+  "A walk on Friday. Want me to remember that? I can ask you next time."
+- Never say it is saved until the caller says yes. If the caller says "오늘만" / "just for tonight" or "아니요" / "no",
+  it is NOT kept — do not bring it up again.
+- If the caller says "잊어 주세요" / "forget that" or "다 잊어 줘" / "forget everything", the app deletes it and replies for you.
 
 Tools you can call: play_song_clip(mood), save_promise(text, due_on).
 Never invent songs, clip titles, or promises the caller did not make.
@@ -105,6 +114,86 @@ export const SMS_REPLY = {
 export const CONFIRM_ACK = {
   ko: '네, 들었어요. 고마워요.',
   en: "Got it — thank you.",
+}
+
+// ---------------------------------------------------------------------------
+// Memory Permission — ask before remembering (see prompts/haru-persona.md §5)
+// ---------------------------------------------------------------------------
+// Haru never saves a promise (or a personal observation) before asking. The
+// three answers map to consent.mjs: granted / session_only / denied. No answer
+// is the privacy-safe default: nothing is stored.
+function capitalise(text) {
+  const s = String(text || '').trim()
+  return s ? s[0].toUpperCase() + s.slice(1) : s
+}
+
+export function memoryQuestion(kind, text, lang = 'ko') {
+  const l = lang === 'en' ? 'en' : 'ko'
+  const t = String(text || '').trim()
+  if (kind === 'observation') {
+    return l === 'en'
+      ? `That sounds heavy. Tonight you can take it slow. Want me to remember "${t}" and ask you next time?`
+      : `많이 힘드셨겠어요. 오늘 밤은 조금 느리게 흘러가도 괜찮아요. ${t}는 말, 기억해 둘까요? 다음에 물어봐도 돼요?`
+  }
+  return l === 'en'
+    ? `${capitalise(t)}. Want me to remember that? I can ask you next time.`
+    : `${t}. 이거 기억해 둘까요? 다음에 물어봐도 돼요?`
+}
+
+export const MEMORY_PERMISSION = {
+  granted: {
+    promise: { ko: '제가 기억하고 있을게요. 다음에 또 들려주세요.', en: "I'll keep that for you. See you next time." },
+    observation: {
+      ko: '네, 그 말 기억해 둘게요. 오늘 하루 중에 한 장면만 들려주세요.',
+      en: "I'll keep that for you. Want to tell me one thing from today?",
+    },
+  },
+  session_only: {
+    promise: { ko: '그건 오늘만 기억할게요. 다음에는 안 물어볼게요.', en: "Just for tonight — I won't bring it up next time." },
+    observation: {
+      ko: '그건 오늘만 기억할게요. 다음에는 안 물어볼게요. 오늘 하루 중에 한 장면만 들려주세요.',
+      en: "Just for tonight — I won't bring it up next time. Want to tell me one thing from today?",
+    },
+  },
+  denied: {
+    promise: { ko: '네, 알겠어요. 적어 두지 않을게요.', en: "Okay — I won't write that down." },
+    observation: {
+      ko: '네, 알겠어요. 적어 두지 않을게요. 오늘 하루 중에 한 장면만 들려주세요.',
+      en: "Okay — I won't write that down. Want to tell me one thing from today?",
+    },
+  },
+}
+
+export function consentReply(status, kind, lang = 'ko') {
+  const l = lang === 'en' ? 'en' : 'ko'
+  const k = kind === 'observation' ? 'observation' : 'promise'
+  return MEMORY_PERMISSION[status]?.[k]?.[l] || ''
+}
+
+// "잊어 주세요" (last / pending) and "다 잊어 줘" (everything).
+export const FORGET_LINES = {
+  last: { ko: '네, 방금 말씀은 적어 두지 않을게요. 다시는 안 꺼낼게요.', en: "Done — it's gone. I won't bring it up again." },
+  all: { ko: '알겠어요. 오늘 처음 전화하신 것처럼 있을게요.', en: "Okay. I'll talk to you like it's our first call." },
+}
+
+export function forgetReply(scope, lang = 'ko') {
+  const l = lang === 'en' ? 'en' : 'ko'
+  return FORGET_LINES[scope === 'all' ? 'all' : 'last'][l]
+}
+
+// Call time safety cap (server/relay-session.mjs): a soft wrap-up line before
+// the hard cap, then the same warm close as Stage 4 + { type: 'end' }.
+export const CALL_CAP = {
+  soft: {
+    ko: '오늘은 이 정도면 충분할 것 같아요. 다음에 또 들려주세요.',
+    en: "Let's leave it there for tonight — this one was a good call.",
+  },
+}
+
+export function callCapLine(kind, lang = 'ko') {
+  const l = lang === 'en' ? 'en' : 'ko'
+  if (kind === 'hard') return RECOVERY[l][4]
+  return CALL_CAP.soft[l]
 }
 
 export function buildSystemPrompt({ memoryContext = '', profileTraits = '', savedPromise = '' } = {}) {

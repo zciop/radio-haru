@@ -184,6 +184,29 @@
   .promise-other s { color: var(--dim); }
   .promise-other.new { animation: flashIn 1.8s ease-out; }
 
+  .consent-box { margin-bottom: 12px; padding: 12px 13px; border-radius: 14px; background: rgba(125, 214, 174, .05); border: 1px solid rgba(125, 214, 174, .18); }
+  .consent-box.pending { background: rgba(244, 181, 95, .1); border-color: rgba(244, 181, 95, .42); box-shadow: 0 0 0 1px rgba(244, 181, 95, .14), 0 10px 26px -16px rgba(244, 181, 95, .5); }
+  .consent-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .consent-head b { color: var(--text); letter-spacing: .02em; }
+  .consent-q { font-size: 14px; font-weight: 700; color: #ffe6c2; line-height: 1.4; }
+  .consent-hint { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.45; }
+  .consent-log { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
+  .consent-log li { font-size: 11.5px; color: var(--muted); display: flex; gap: 8px; align-items: center; font-variant-numeric: tabular-nums; }
+  .consent-chip { font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px; background: rgba(255, 255, 255, .07); color: var(--text); white-space: nowrap; }
+  .consent-chip.granted { background: rgba(125, 214, 174, .2); color: var(--green); }
+  .consent-chip.session_only { background: rgba(141, 180, 255, .18); color: var(--blue); }
+  .consent-chip.denied, .consent-chip.unanswered, .consent-chip.revoked, .consent-chip.forgotten { background: rgba(238, 143, 148, .18); color: var(--rose); }
+  .badge.consent { background: rgba(125, 214, 174, .16); color: var(--green); }
+  .badge.forgotten { background: rgba(255, 255, 255, .08); color: var(--muted); }
+  .promise-other.forgotten s { font-style: italic; }
+
+  .cap-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .cap-row > span:first-child { font-weight: 700; flex: none; }
+  .cap-bar { flex: 1; height: 6px; border-radius: 999px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+  .cap-fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--green), var(--amber)); transition: width .3s linear; }
+  .cap-fill.warn { background: linear-gradient(90deg, var(--amber), var(--rose)); }
+  #callCapText { white-space: nowrap; }
+
   .steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
   .steps li { position: relative; padding: 9px 8px 9px; border-radius: 14px; background: rgba(255, 255, 255, .03); border: 1px solid var(--line); display: flex; gap: 6px; align-items: flex-start; transition: .2s; min-height: 68px; }
   .steps li b { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 800; background: rgba(255, 255, 255, .07); color: var(--muted); flex: none; }
@@ -325,9 +348,10 @@
 
       <div class="panel hud-card">
         <div class="card-head">
-          <h2>약속 <span>PROMISES</span></h2>
+          <h2>약속 <span>PROMISES · MEMORY PERMISSION</span></h2>
           <span class="count" id="promiseCount">—</span>
         </div>
+        <div id="consentBox"></div>
         <div id="promises"></div>
       </div>
 
@@ -344,6 +368,11 @@
         </ol>
         <div class="recovery-reason" id="recoveryReason"></div>
         <ul class="recovery-log" id="recoveryLog"></ul>
+        <div class="cap-row" title="비용 안전장치: 240초 소프트 안내 · 300초 하드 캡 (MAX_CALL_SECONDS)">
+          <span>통화 시간 캡</span>
+          <div class="cap-bar"><div class="cap-fill" id="capFill"></div></div>
+          <span id="callCapText">—</span>
+        </div>
       </div>
 
       <p class="hud-note">HUD 프레임(<code>type:'hud'</code>)은 시뮬레이터(<code>?hud=1</code>)에만 전송됩니다 — Twilio 실통화에는 <code>text</code>·<code>play</code>·<code>end</code>만 나갑니다.</p>
@@ -392,7 +421,7 @@
   let lastChipLang = ''
   let memBootstrapped = false
   const flashUntil = { obs: new Map(), sum: new Map(), trait: new Map(), promise: new Map(), asked: new Map() }
-  const renderKeys = { mem: '', promise: '', recovery: '' }
+  const renderKeys = { mem: '', promise: '', recovery: '', consent: '' }
 
   const LANG_SOURCE_LABEL = { auto: '발화에서 자동 전환', explicit: '명시 선택', profile: '저장된 언어 프로필', default: '기본값' }
   const MIC_LABEL = {
@@ -402,7 +431,16 @@
     listening: ['듣는 중', '3.0초 동안 조용하면 1단계 복구가 시작됩니다'],
     ended: ['통화 종료', '따뜻하게 마무리했어요'],
   }
-  const REASON_LABEL = { silence: '침묵', misrecognition: '오인식·짧은 발화', error: '기술 오류' }
+  const REASON_LABEL = { silence: '침묵', misrecognition: '오인식·짧은 발화', error: '기술 오류', call_cap: '통화 시간 캡' }
+  const CONSENT_KIND_LABEL = { promise: '약속', observation: '관찰', memory: '기억', all: '전체' }
+  const CONSENT_STATUS_LABEL = {
+    granted: '기억 허가 ✓',
+    session_only: '오늘만 · 저장 안 함',
+    denied: '적어 두지 않음',
+    unanswered: '무응답 · 저장 안 함',
+    revoked: '취소됨',
+    forgotten: '잊음 ✓',
+  }
 
   // ------------------------------------------------------------------ transcript
   function addMessage(cls, text, who) {
@@ -484,7 +522,7 @@
       resetFlashes()
       snap = null
       prevSnap = null
-      renderKeys.mem = renderKeys.promise = renderKeys.recovery = ''
+      renderKeys.mem = renderKeys.promise = renderKeys.recovery = renderKeys.consent = ''
       $('session').textContent = sessionId
       updateCountdown()
       refreshControls()
@@ -558,7 +596,10 @@
       memory: { traits: {}, observations: [], summaries: [], callCount: 0, lastCallAt: null },
       promises: [],
       openPromise: null,
+      pendingConsent: null,
+      consents: [],
       call: null,
+      callTime: null,
       at: Date.now(),
     }
   }
@@ -613,6 +654,17 @@
       }
     }
 
+    if (event === 'call_soft_wrap') {
+      showBanner(s.lang === 'en'
+        ? 'Soft wrap-up (240 s) — Haru gently suggests wrapping up; the call closes at the hard cap (300 s).'
+        : '소프트 마무리 안내(240초) — 하루가 조심스럽게 마무리를 권해요. 300초 하드 캡에서 따뜻하게 종료됩니다.')
+    }
+    if (event === 'call_cap') {
+      showBanner(s.lang === 'en'
+        ? 'Call time cap reached (300 s) — warm close sent and the call ended.'
+        : '통화 시간 캡(300초) 도달 — 따뜻한 마무리 인사와 함께 통화를 종료했어요.')
+    }
+
     if (event !== 'memory_refresh') {
       if (s.mic === 'ended' || s.stage >= 4) {
         countdown = null
@@ -643,6 +695,9 @@
     if (pKey !== renderKeys.promise) { renderKeys.promise = pKey; renderPromises(s) }
     const rKey = JSON.stringify([s.stage, s.mic, s.recovery && s.recovery.reason, s.recovery && s.recovery.keyword, s.recoveryLog, s.lang])
     if (rKey !== renderKeys.recovery) { renderKeys.recovery = rKey; renderRecovery(s) }
+    const cKey = JSON.stringify([s.pendingConsent, s.consents, s.lang])
+    if (cKey !== renderKeys.consent) { renderKeys.consent = cKey; renderConsent(s) }
+    updateCallCap()
   }
 
   // ------------------------------------------------------------------ render: status
@@ -726,10 +781,43 @@
     }
   }
 
+  // ------------------------------------------------------------------ render: consent
+  function renderConsent(s) {
+    const box = $('consentBox')
+    box.innerHTML = ''
+    const pending = s.pendingConsent
+    const log = s.consents || []
+    const en = s.lang === 'en'
+    const wrap = el('div', 'consent-box' + (pending ? ' pending' : ''))
+    const head = el('div', 'consent-head')
+    head.appendChild(el('b', '', en ? 'Memory Permission · 기억 동의' : '기억 동의 MEMORY PERMISSION'))
+    head.appendChild(el('span', '', pending ? (en ? 'waiting for answer' : '동의 대기') : (log.length ? `${log.length} decisions` : '아직 결정 없음')))
+    wrap.appendChild(head)
+    if (pending) {
+      wrap.appendChild(el('div', 'consent-q', `${CONSENT_KIND_LABEL[pending.kind] || pending.kind} · “${pending.text}”`))
+      wrap.appendChild(el('div', 'consent-hint', en ? 'Yes / Just for tonight / No (DTMF 1 / 2 / 3). No answer = not stored.' : '네 · 오늘만 · 아니요 (DTMF 1/2/3) — 답이 없으면 저장하지 않아요.'))
+    } else {
+      wrap.appendChild(el('div', 'consent-hint', en ? 'Haru asks before she keeps a memory. “Forget that” deletes it at once.' : '하루는 저장하기 전에 먼저 물어봐요. “잊어 주세요”라고 하면 즉시 지워요.'))
+    }
+    if (log.length) {
+      const ul = el('ul', 'consent-log')
+      for (const c of [...log].reverse().slice(0, 5)) {
+        const li = el('li')
+        li.appendChild(el('span', 'consent-chip ' + c.status, CONSENT_STATUS_LABEL[c.status] || c.status))
+        li.appendChild(el('span', '', (CONSENT_KIND_LABEL[c.kind] || c.kind) + (c.reason ? ` · ${c.reason}` : '')))
+        li.appendChild(el('span', '', fmtTime(c.at)))
+        ul.appendChild(li)
+      }
+      wrap.appendChild(ul)
+    }
+    box.appendChild(wrap)
+  }
+
   // ------------------------------------------------------------------ render: promises
   function statusLabel(p) {
     if (p.status === 'open') return 'OPEN'
     if (p.status === 'done') return '완료'
+    if (p.status === 'forgotten') return '잊음 ✓'
     return '새 약속으로 대체됨'
   }
   function renderPromises(s) {
@@ -752,7 +840,14 @@
       const card = el('div', 'promise-open' + (flashing ? ' new' : ''))
       const top = el('div', 'promise-top')
       top.appendChild(el('div', 'promise-text', open.text))
-      top.appendChild(el('span', 'badge ' + (asked ? 'asked' : 'open'), asked ? '첫마디로 물어봄 ✓' : 'OPEN'))
+      const badges = el('div', '')
+      badges.style.display = 'flex'
+      badges.style.gap = '5px'
+      badges.style.flexWrap = 'wrap'
+      badges.style.justifyContent = 'flex-end'
+      if (open.consent === 'granted') badges.appendChild(el('span', 'badge consent', '기억 허가 ✓'))
+      badges.appendChild(el('span', 'badge ' + (asked ? 'asked' : 'open'), asked ? '첫마디로 물어봄 ✓' : 'OPEN'))
+      top.appendChild(badges)
       card.appendChild(top)
       const meta = []
       if (open.due_on) meta.push(`기한 ${open.due_on}`)
@@ -768,9 +863,10 @@
     if (others.length) {
       const wrap = el('div', 'promise-others')
       for (const p of others) {
-        const row = el('div', 'promise-other' + (activePromise.has(p.id) ? ' new' : ''))
-        row.appendChild(el('s', '', p.text))
-        row.appendChild(el('span', 'badge ' + (p.status === 'done' ? 'done' : 'superseded'), statusLabel(p)))
+        const forgotten = p.status === 'forgotten'
+        const row = el('div', 'promise-other' + (forgotten ? ' forgotten' : '') + (activePromise.has(p.id) ? ' new' : ''))
+        row.appendChild(el('s', '', forgotten ? '(지워진 기억 — 내용 없음)' : p.text))
+        row.appendChild(el('span', 'badge ' + (p.status === 'done' ? 'done' : forgotten ? 'forgotten' : 'superseded'), statusLabel(p)))
         wrap.appendChild(row)
       }
       box.appendChild(wrap)
@@ -835,6 +931,30 @@
   }
   setInterval(updateCountdown, 100)
 
+  // ------------------------------------------------------------------ call cap meter
+  function updateCallCap() {
+    const s = snap
+    const text = $('callCapText')
+    const fill = $('capFill')
+    if (!s) { text.textContent = '—'; fill.style.width = '0%'; return }
+    const ct = s.callTime || {}
+    if (!ct.startedAt || !ct.hardCapSec) {
+      text.textContent = ct.hardCapSec === 0 ? '캡 해제' : '—'
+      fill.style.width = '0%'
+      fill.classList.remove('warn')
+      return
+    }
+    const live = s.mic && s.mic !== 'ended'
+    const elapsedMs = (ct.elapsedSec || 0) * 1000 + (live ? Math.max(0, Date.now() - (s.at || Date.now())) : 0)
+    const pct = Math.max(0, Math.min(1, elapsedMs / (ct.hardCapSec * 1000)))
+    fill.style.width = (pct * 100).toFixed(1) + '%'
+    fill.classList.toggle('warn', Boolean(ct.softWarned) || (ct.softCapSec && elapsedMs >= ct.softCapSec * 1000))
+    const sec = Math.floor(elapsedMs / 1000)
+    const hard = Math.floor(ct.hardCapSec)
+    text.textContent = `${pad2(Math.floor(sec / 60))}:${pad2(sec % 60)} / ${pad2(Math.floor(hard / 60))}:${pad2(hard % 60)}${ct.softWarned ? ' · 소프트 안내 ✓' : ''}`
+  }
+  setInterval(updateCallCap, 250)
+
   // ------------------------------------------------------------------ controls
   function refreshControls() {
     const connected = Boolean(ws && ws.readyState === 1)
@@ -865,6 +985,11 @@
       '오늘 좀 힘들었어요',
       '신나는 노래 듣고 싶어요',
       '금요일에 산책할게요',
+      '네, 기억해 줘요',
+      '오늘만 얘기할래요',
+      '아니요',
+      '잊어 주세요',
+      '다 잊어 줘',
       '나 지난번에 뭐라고 했지?',
       '음...',
     ],
@@ -872,6 +997,11 @@
       'Tuesday was really rough',
       'Play something upbeat',
       "I'll take a walk on Friday",
+      'Yes, remember it',
+      'Just for tonight',
+      'No',
+      'Forget that',
+      'Forget everything',
       'What do you remember about me?',
       'um...',
     ],
@@ -923,6 +1053,8 @@
         },
         promises,
         openPromise: promises.find((p) => p.status === 'open') || null,
+        pendingConsent: null,
+        consents: (memory.consents || []).slice(-10),
       }
       applySnapshot(next, memBootstrapped ? 'memory_refresh' : 'memory_boot')
       memBootstrapped = true
@@ -933,11 +1065,13 @@
   const REPLAY = {
     ko: {
       caller: 'demo-haru',
-      call1Note: '1회차 통화 — 목소리를 듣고, 신청곡을 틀고, 작은 약속 하나를 저장합니다',
+      call1Note: '1회차 통화 — 힘든 하루도, 약속도 먼저 물어보고(“기억해 둘까요?”) “네”라고 한 것만 저장합니다',
       call1: [
         { text: '오늘 좀 힘들었어요', pause: 750 },
+        { text: '네', pause: 750 },
         { text: '신나는 노래 듣고 싶어요', pause: 1050 },
         { text: '금요일에 산책할게요', pause: 1050 },
+        { text: '네', pause: 1050 },
       ],
       call2Note: '2회차 통화 — 같은 번호로 다시 걸었어요. 하루의 첫마디가 1회차의 약속을 먼저 꺼냅니다',
       call2: [{ text: '갔다 왔어요', pause: 750 }],
@@ -945,11 +1079,13 @@
     },
     en: {
       caller: 'demo-haru-en',
-      call1Note: 'Call #1 — she listens, plays a song request, and saves one small promise',
+      call1Note: 'Call #1 — she listens, plays a song request, and saves a memory only after asking “Want me to remember that?”',
       call1: [
         { text: 'Tuesday was really rough', pause: 750 },
+        { text: 'Yes', pause: 750 },
         { text: 'Play something upbeat', pause: 1050 },
         { text: "I'll take a walk on Friday", pause: 1050 },
+        { text: 'Yes', pause: 1050 },
       ],
       call2Note: 'Call #2 — same number. Her first line is the promise from call #1.',
       call2: [{ text: 'I did!', pause: 750 }],

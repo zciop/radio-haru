@@ -89,7 +89,7 @@ test('OpenAI streaming: tokens stream, tool call is parsed and executed by the D
   }
 })
 
-test('LLM path: save_promise tool call writes the promise store', async () => {
+test('LLM path: save_promise is held for Memory Permission and saved only after the caller says 네', async () => {
   const responses = [
     () =>
       sseResponse([
@@ -110,20 +110,47 @@ test('LLM path: save_promise tool call writes the promise store', async () => {
           ],
         },
       ]),
-    () => sseResponse([{ choices: [{ delta: { content: '금요일에 산책하기. 제가 기억할게요.' } }] }]),
+    () => sseResponse([{ choices: [{ delta: { content: '금요일에 산책하기. 이거 기억해 둘까요? 다음에 물어봐도 돼요?' } }] }]),
   ]
-  const llm = createOpenAiLlm({ apiKey: 'sk-test', fetchImpl: async () => responses.shift()() })
+  const calls = []
+  const fetchImpl = async (_url, init) => {
+    calls.push(JSON.parse(init.body))
+    return responses.shift()()
+  }
+  const llm = createOpenAiLlm({ apiKey: 'sk-test', fetchImpl })
   const dir = mkdtempSync(join(tmpdir(), 'haru-llm-'))
   try {
     const store = createStore(dir)
     const dj = createDj({ store, clips: createClipStore(join(root, 'public')), llm, publicBaseUrl: 'https://radio.example' })
     dj.openCall({ callerId: '+15550008888', lang: 'ko' })
-    for await (const _ev of dj.stream({ callerId: '+15550008888', text: '금요일에 산책할게요', lang: 'ko' })) {
-      /* drain */
+
+    let askText = ''
+    for await (const ev of dj.stream({ callerId: '+15550008888', text: '금요일에 산책할게요', lang: 'ko' })) {
+      if (ev.type === 'text') askText += ev.token
     }
+    assert.match(askText, /기억해 둘까요/)
+    // The promise is NOT stored yet — the app holds it and asks the caller.
+    assert.equal(store.getOpenPromise('+15550008888'), null)
+    assert.equal(dj.getPendingConsent('+15550008888').text, '금요일에 산책하기')
+    // The tool result told the model that consent is pending
+    const toolMsg = calls[1].messages.find((m) => m.role === 'tool')
+    assert.ok(toolMsg)
+    assert.match(toolMsg.content, /"consent":"pending"/)
+
+    // The caller says yes -> the deterministic consent handler writes the promise (no LLM call).
+    let grantText = ''
+    let meta = null
+    for await (const ev of dj.stream({ callerId: '+15550008888', text: '네', lang: 'ko' })) {
+      if (ev.type === 'text') grantText += ev.token
+      if (ev.type === 'meta') meta = ev
+    }
+    assert.match(grantText, /기억하고 있을게요/)
+    assert.ok(meta.toolCalls.includes('save_promise'))
     const saved = store.getOpenPromise('+15550008888')
     assert.equal(saved.text, '금요일에 산책하기')
     assert.equal(saved.due_on, '2026-12-18')
+    assert.equal(saved.consent, 'granted')
+    assert.equal(calls.length, 2)
     dj.endCall('+15550008888')
   } finally {
     rmSync(dir, { recursive: true, force: true })

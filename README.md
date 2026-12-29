@@ -23,16 +23,45 @@
 | **Memory** | JSON store under `data/` — profiles (traits, observations, summaries, consents) + promises |
 | **Live HUD** | Split simulator dashboard: call transcript + mic/silence countdown on the left; `traits / observations / summaries`, `promises` + Memory Permission panel, the `1 → 2 → 3 → 4` recovery ladder and the call-cap meter updating live on the right. HUD frames (`type:'hud'`) are sent only to simulator connections (`?hud=1`), never to Twilio. |
 | **Two-call replay** | One click (`▶ 2회차 리플레이 · KO` / `▶ 2-call replay · EN`) in the web simulator runs the whole arc: call #1 asks permission and saves a promise, hangs up, call #2 opens with that promise. |
-| **Works offline** | Yes: web simulator at `/`, CLI simulator (`npm run sim`), 63 automated tests |
+| **Works offline** | Yes: web simulator at `/`, CLI simulator (`npm run sim`), **97 automated tests** |
 
 ```bash
 npm install
-npm test          # 63 tests (consent/forget, call cap + 4-stage ladder, language, persona/recovery, silence timer, store, DJ brain, bilingual HUD + replay page, OpenAI streaming mock, TwiML/signature, WebSocket end-to-end)
+npm test          # 97 tests (63 v2 + 34 v3: spoken ledger, promise callback, thread-hold, metrics, Agent Connect adapter)
 npm start         # http://localhost:3000  → local web simulator (talks the real Conversation Relay WebSocket protocol)
 npm run sim       # CLI simulator (same protocol) — use --caller demo-caller --lang ko or --script "…;…"
 ```
 
 No Twilio account and no OpenAI key are needed to run and test the whole conversation locally.
+
+---
+
+## v3 — Spoken Consent Ledger · Promise Contract · Thread-hold · Measured relay craft (implemented in code)
+
+> **Nothing is deployed or claimed as measured yet.** `GET /api/metrics` returns server-side numbers labelled `local-simulator` until a real call is made; no latency figure in this README is an end-to-end call claim.
+
+| v3 feature | What it does (and where) |
+|---|---|
+| **R-1 · Spoken Consent Ledger** | "뭐 기억하고 있어?" → Haru reads back **only what you said yes to**, oldest → newest, by number: `네가 '네'라고 해 준 것만 들려줄게요. 지금 두 개예요. 첫째, 화요일이 힘들었다. 둘째, 금요일에 산책하기. 이게 전부예요. 지우고 싶으면 번호로 말해요.` "첫 번째 지워" → `지웠어요. 이제 하나만 남았어요.` (promise, observation, summary and call-log line are scrubbed — `store.forgetLedgerIndex` → `forget`). DTMF `1–5` within 15 s of the read deletes that item too. This turn is handled by the deterministic gate **before any LLM call** (`dj.mjs` `handleMemoryControl` → `streamLlm` is never reached); consent answers, ledger reads/deletes, callback contract/opt-out and callback outcome never touch the model. HUD: `MEMORY LEDGER` panel. |
+| **R-2 · Promise Contract** | "금요일 밤 열 시에 산책 갔는지 전화해 줘" → Haru reads the contract back: time, question, and how to stop her (`네, 금요일 밤 열 시에 제가 전화해서 물어볼게요. 산책 다녀오셨어요? 받기 싫으시면 안 받으셔도 돼요. 그만이라고 말씀하시면 다시는 먼저 걸지 않아요.`) → **only after '네'** is a callback scheduled (`scheduled_calls.json`). Rules: one promise per caller (a second supersedes), **quiet hours 23:00–08:00 local (`HARU_TZ`, default Asia/Seoul) are never called** — the due time moves to the next 08:00 and the contract says so — **at most 2 attempts** with a 10-minute retry, **"그만 전화해 줘"** is a permanent opt-out (`traits.no_outbound`, cancels the promise), forgetting wipes scheduled calls, and a process-wide ceiling of 6 outbound calls per hour. The outbound call (`server/outbound.mjs`) uses Twilio REST `Calls.json` with `/twiml?scheduled=<id>`; the WS `setup` carries `scheduled`, and `dj.openCall({scheduledId})` opens with `여보세요, 하루예요. 약속한 금요일 밤 열 시예요. 산책 다녀오셨어요?` (or the TAC `initiateOutboundConversation` path). The first real answer becomes a guilt-free outcome (`did` / `didnt` / `unknown`). HUD: `PROMISE CALLBACK` card. |
+| **Thread-hold** | If the caller cuts in, the next normal reply ends with `아, 그리고 아까 하던 말 — …` (the interrupted tail, ≤ 70 chars, one-shot; `server/thread-hold.mjs`, wired in `relay-session.mjs` and `tac-session.mjs`). Control turns (forget, opt-out, consent answers, ledger) discard the pending resume. |
+| **Measured relay craft** | `GET /api/metrics` → `promptToFirstTokenMs`, `promptToLastTokenMs`, `callConnectMs`, `interruptToNextTokenMs` (nearest-rank p50/p95, `n`, min/max), `interrupts`, `resumes`, `recoveries`, each labelled `source: local-simulator | relay | tac`. Definitions: prompt→first token = final `prompt` WS frame received → first `text` token sent (server-side; Twilio STT/TTS sits outside); call connect = `POST /twiml` → WS `setup`; interrupt→next token = `interrupt` frame → first token of the next reply. HUD header shows it live. |
+| **Agent Connect adapter (`HARU_RUNTIME=tac`)** | `server/tac-session.mjs` + `server/tac.mjs`: the same DJ brain on TAC callbacks using only the verified `twilio-agent-connect@2.8.0` surface (`onMessageReady`, `onInterrupt.utteranceUntilInterrupt`, `voiceChannel.onDtmf / onCallStatus / onCallEnded`, `sendResponse`, `initiateOutboundConversation`, `TACServer`). **Known limits from the 2.8.0 typings**: no audio `play` API → the 15-second song clip is not played on TAC (Haru still says the clip intro); no silence event → the adapter owns the 4-stage silence timer itself. The package is an **optional dependency**, imported dynamically only when `HARU_RUNTIME=tac`; without it startup fails with `npm install twilio-agent-connect@^2.8.0` (Node >= 22.13 for TAC). The default stays **Conversation Relay** until a real TAC call is verified — do not write "Built with Agent Connect" before then. |
+
+**New environment variables**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HARU_RUNTIME` | `relay` | `relay` (Twilio Conversation Relay — default) or `tac` (Agent Connect adapter) |
+| `HARU_TZ` | `Asia/Seoul` | Time zone for callback parsing, labels and quiet hours (23:00–08:00) |
+| `SCHEDULER_ENABLED` | `true` | `false` disables the callback scheduler loop |
+| `SCHEDULER_INTERVAL_MS` | `30000` | Scheduler tick interval |
+| `METRICS_SOURCE` | `local-simulator` (or `relay` when `TWILIO_VOICE_PUBLIC_DOMAIN` is set) | Label returned by `/api/metrics` |
+| `HARU_VOICE_EN` | `HARU_VOICE` | Voice id for English calls |
+
+**Try it locally (no keys):** `npm start` → open `/?hud=1` → call, say "화요일이 힘들었어요" → "네" → "금요일에 산책할게요" → "네" → "뭐 기억하고 있어?" → two numbered items → "첫 번째 지워" → one item. Then "3분 뒤에 전화해 줘" → contract → "네" → the `PROMISE CALLBACK` card appears (with no Twilio credentials the scheduler logs `outbound_not_configured`; scheduling rules are covered by `tests/callback.test.mjs` with a fake outbound).
+
+**Honest limits (v3):** no real call has been measured yet — every number is `local-simulator`; the scheduler has only been exercised with a fake outbound adapter; TAC has not made a real call (adapter tested with a fake channel only); "길게 이어 말하기" resume is one-shot and ≤ 70 characters by design.
 
 ---
 

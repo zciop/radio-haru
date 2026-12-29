@@ -216,3 +216,121 @@ export function formatMemory(memory) {
   }
   return lines.length ? lines.join('\n') : '(none)'
 }
+
+// ===========================================================================
+// v3 · R-1 Spoken Consent Ledger lines
+// ===========================================================================
+const KO_COUNT = ['', '한', '두', '세', '네', '다섯', '여섯', '일곱', '여덟', '아홉', '열']
+const KO_COUNT_NUM = ['', '하나', '둘', '셋', '넷', '다섯', '여섯', '일곱', '여덟', '아홉', '열']
+const KO_ORD = ['', '첫째', '둘째', '셋째', '넷째', '다섯째', '여섯째', '일곱째', '여덟째', '아홉째', '열째']
+const EN_COUNT = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten']
+const EN_ORD = ['', 'First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth', 'Ninth', 'Tenth']
+
+export function ledgerNone(lang = 'ko') {
+  return lang === 'en' ? "There's nothing I'm keeping right now." : '지금은 기억하고 있는 게 없어요.'
+}
+
+export function ledgerIntro(n, lang = 'ko') {
+  const c = Math.max(0, Math.min(10, n))
+  if (lang === 'en') return `Only what you said yes to. ${EN_COUNT[c] || c} thing${c === 1 ? '' : 's'}.`
+  return `네가 '네'라고 해 준 것만 들려줄게요. 지금 ${KO_COUNT[c] || c} 개예요.`
+}
+
+export function ledgerItem(ord, text, _kind = 'observation', lang = 'ko') {
+  const o = Math.max(1, Math.min(10, ord))
+  if (lang === 'en') return `${EN_ORD[o] || o}: ${text}.`
+  return `${KO_ORD[o] || o}, ${text}.`
+}
+
+export function ledgerFooter(lang = 'ko') {
+  return lang === 'en' ? "That's all. To erase one, say its number." : '이게 전부예요. 지우고 싶으면 번호로 말해요.'
+}
+
+/** The whole spoken ledger: intro + numbered items + footer. */
+export function ledgerSpeech(items, lang = 'ko') {
+  const list = Array.isArray(items) ? items : []
+  if (list.length === 0) return ledgerNone(lang)
+  const body = list.map((it, i) => ledgerItem(i + 1, it.text, it.kind, lang)).join(' ')
+  return `${ledgerIntro(list.length, lang)} ${body} ${ledgerFooter(lang)}`
+}
+
+export function ledgerDeleted(ord, left, lang = 'ko') {
+  if (lang === 'en') return left > 0 ? `Deleted. Now only ${left} ${left === 1 ? 'is' : 'are'} left.` : 'Deleted. Nothing is left.'
+  return left > 0 ? `지웠어요. 이제 ${KO_COUNT_NUM[left] || left}만 남았어요.` : '지웠어요. 이제 아무것도 남지 않았어요.'
+}
+
+export function ledgerNoSuch(n, count, lang = 'ko') {
+  if (lang === 'en') return `I only have ${count}. Say a number from 1 to ${count}.`
+  return `지금은 ${count}개뿐이에요. 1번부터 ${count}번까지 중에서 말해 주세요.`
+}
+
+// ===========================================================================
+// v3 · R-2 Promise Callback lines (contract → yes → call → outcome)
+// ===========================================================================
+function labelOf(whenLabel, lang) {
+  if (whenLabel && typeof whenLabel === 'object') return lang === 'en' ? whenLabel.en || whenLabel.ko : whenLabel.ko || whenLabel.en
+  return String(whenLabel || '')
+}
+
+export function callbackContract({ whenLabel, question, questionEn, lang = 'ko', adjusted = false } = {}) {
+  const l = lang === 'en' ? 'en' : 'ko'
+  const when = labelOf(whenLabel, l)
+  const q = l === 'en' ? questionEn || question || 'How did it go?' : question || '잘 지내셨어요?'
+  if (l === 'en') {
+    const lead = adjusted ? "That's too late at night, so " : ''
+    return `${lead}Okay — I'll call you at ${when} and ask: ${q} You don't have to pick up. And if you say "no more calls", I never call first again.`
+  }
+  const lead = adjusted ? '그 시간은 너무 늦어서, ' : ''
+  return `${lead}네, ${when}에 제가 전화해서 물어볼게요. ${q} 받기 싫으시면 안 받으셔도 돼요. 그만이라고 말씀하시면 다시는 먼저 걸지 않아요.`
+}
+
+export function callbackConfirmed(whenLabel, lang = 'ko') {
+  const when = labelOf(whenLabel, lang)
+  return lang === 'en' ? `It's a promise. I'll call you first ${when}.` : `좋아요, 약속했어요. ${when}에 제가 먼저 걸게요.`
+}
+
+export function callbackDeclined(lang = 'ko') {
+  return lang === 'en' ? 'Okay, I won\'t call. Call me whenever you like.' : '알겠어요. 전화 안 걸게요. 필요하면 언제든 들려주세요.'
+}
+
+export function callbackAskTime(lang = 'ko') {
+  return lang === 'en' ? 'What time should I call? For example, Friday at ten.' : '몇 시에 전화드릴까요? 예) 금요일 밤 열 시.'
+}
+
+function koreanCopula(word) {
+  const last = String(word || '').trim().slice(-1)
+  const code = last.charCodeAt(0)
+  const hasBatchim = code >= 0xac00 && code <= 0xd7a3 && (code - 0xac00) % 28 !== 0
+  return hasBatchim ? '이에요' : '예요'
+}
+
+export function callbackGreeting(rec, lang = null) {
+  const l = (lang || rec?.lang) === 'en' ? 'en' : 'ko'
+  const when = labelOf(rec?.whenLabel, l)
+  const q = l === 'en' ? rec?.questionEn || rec?.question || 'How did it go?' : rec?.question || '잘 지내셨어요?'
+  return l === 'en'
+    ? `Hello, it's Haru. It's the ${when} we promised. ${q}`
+    : `여보세요, 하루예요. 약속한 ${when}${koreanCopula(when)}. ${q}`
+}
+
+export function callbackDid(lang = 'ko') {
+  return lang === 'en' ? "That's wonderful — you kept it. Thank you." : '정말 잘하셨어요. 그 약속, 지켜 주셔서 고마워요.'
+}
+
+export function callbackDidnt(lang = 'ko') {
+  return lang === 'en'
+    ? "That's okay — a promise can wait until tomorrow. I'm glad you picked up."
+    : '괜찮아요. 약속은 내일 다시 해 봐도 돼요. 오늘 얘기 들려주셔서 좋아요.'
+}
+
+export function callbackUnknown(lang = 'ko') {
+  return lang === 'en' ? 'Thank you. How was your day?' : '고마워요. 오늘 하루는 어떠셨어요?'
+}
+
+export function callbackOptOut(lang = 'ko') {
+  return lang === 'en' ? "Okay. I won't call you first again." : '네, 알겠어요. 다시는 먼저 걸지 않을게요.'
+}
+
+export function resumeLead(lang = 'ko') {
+  return lang === 'en' ? 'Oh, and as I was saying — ' : '아, 그리고 아까 하던 말 — '
+}

@@ -62,5 +62,15 @@ export function loadConfig(env = process.env) {
     // a warm close + { type: 'end' } at maxCallSeconds. 0 disables the cap.
     maxCallSeconds: parseSeconds(env.MAX_CALL_SECONDS, 300),
     softWrapSeconds: parseSeconds(env.SOFT_WRAP_SECONDS, 240),
+    // ---- v3 ----
+    // HARU_RUNTIME=relay (default, Conversation Relay + 15 s song clips) | tac (Agent Connect adapter)
+    runtime: String(env.HARU_RUNTIME || 'relay').toLowerCase() === 'tac' ? 'tac' : 'relay',
+    // Quiet hours (23:00–08:00) and callback times follow this zone.
+    tz: env.HARU_TZ || 'Asia/Seoul',
+    schedulerEnabled: env.SCHEDULER_ENABLED !== 'false',
+    schedulerIntervalMs: Number(env.SCHEDULER_INTERVAL_MS || 30000),
+    voiceEn: env.HARU_VOICE_EN || env.HARU_VOICE || 'cgSgspJ2msm6clMCkdW9',
+    // /api/metrics label: never claim a real call before one is measured.
+    metricsSource: env.METRICS_SOURCE || (publicDomain ? 'relay' : 'local-simulator'),
   }
 }

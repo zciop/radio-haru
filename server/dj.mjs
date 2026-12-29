@@ -19,9 +19,30 @@ import {
   consentReply,
   forgetReply,
   callCapLine,
+  ledgerSpeech,
+  ledgerDeleted,
+  ledgerNoSuch,
+  callbackContract,
+  callbackConfirmed,
+  callbackDeclined,
+  callbackAskTime,
+  callbackGreeting,
+  callbackDid,
+  callbackDidnt,
+  callbackUnknown,
+  callbackOptOut,
 } from './persona.mjs'
 import { dtmfAnswer, extractKeyword, recoveryLine, tokenizeText } from './recovery.mjs'
-import { classifyConsent, classifyForget, CONSENT_DTMF } from './consent.mjs'
+import {
+  classifyConsent,
+  classifyForget,
+  classifyLedger,
+  detectCallbackRequest,
+  extractCallbackQuestion,
+  classifyCallbackOptOut,
+  classifyCallbackOutcome,
+  CONSENT_DTMF,
+} from './consent.mjs'
 import { analyzeLanguage } from './language.mjs'
 import { HARU_TOOLS } from './llm.mjs'
 
@@ -125,7 +146,7 @@ export function detectMood(text) {
   return 'quiet'
 }
 
-export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = () => new Date(), logger = console } = {}) {
+export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = () => new Date(), logger = console, tz = 'Asia/Seoul' } = {}) {
   const histories = new Map() // callerId -> [{ role, content }]
   const callState = new Map() // callerId -> { lang, promiseMade, greetingPromised }
   const baseUrl = () => (typeof publicBaseUrl === 'function' ? publicBaseUrl() : publicBaseUrl)
@@ -155,7 +176,15 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
   function ensureState(callerId, lang) {
     let state = callState.get(callerId)
     if (!state) {
-      state = { lang: lang === 'en' ? 'en' : 'ko', promiseMade: false, greetingPromised: false }
+      state = {
+        lang: lang === 'en' ? 'en' : 'ko',
+        promiseMade: false,
+        greetingPromised: false,
+        pendingCallback: null,
+        scheduledId: null,
+        awaitingCallbackAnswer: false,
+        ledgerOpenUntil: 0,
+      }
       callState.set(callerId, state)
     }
     if (!Array.isArray(state.declinedTexts)) state.declinedTexts = []
@@ -163,6 +192,10 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
     if (!Array.isArray(state.memoryStack)) state.memoryStack = []
     if (state.pendingConsent === undefined) state.pendingConsent = null
     if (state.lastMemory === undefined) state.lastMemory = null
+    if (state.pendingCallback === undefined) state.pendingCallback = null
+    if (state.scheduledId === undefined) state.scheduledId = null
+    if (state.awaitingCallbackAnswer === undefined) state.awaitingCallbackAnswer = false
+    if (state.ledgerOpenUntil === undefined) state.ledgerOpenUntil = 0
     return state
   }
 
@@ -197,6 +230,8 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
         const row = store.savePromise(callerId, { text: pending.text, due_on: pending.due_on || null, consent: 'granted' })
         store.addObservation(callerId, lang === 'en' ? `made a promise: ${pending.text}` : `약속을 했다: ${pending.text}`)
         state.promiseMade = true
+        // v3 · R-1: only what the caller said yes to enters the spoken ledger.
+        store.addLedgerMemory(callerId, { kind: 'promise', text: pending.text, lang, promiseId: row?.id || null })
         const item = { kind: 'promise', text: pending.text, sourceText: pending.sourceText || null, promiseId: row?.id || null }
         state.lastMemory = item
         state.memoryStack.push(item)
@@ -208,6 +243,7 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
         }
       }
       store.addObservation(callerId, pending.text)
+      store.addLedgerMemory(callerId, { kind: 'observation', text: pending.text, lang })
       const item = { kind: 'observation', text: pending.text, sourceText: pending.sourceText || null }
       state.lastMemory = item
       state.memoryStack.push(item)
@@ -236,6 +272,10 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
     if (scope === 'all') {
       const res = store.forgetCaller(callerId)
       state.pendingConsent = null
+      state.pendingCallback = null
+      state.awaitingCallbackAnswer = false
+      state.scheduledId = null
+      state.ledgerOpenUntil = 0
       state.lastMemory = null
       state.memoryStack = []
       state.promiseMade = false
@@ -247,10 +287,12 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
         toolCalls: ['forget_caller'],
         forgotten: { ...res, scope: 'all' },
         consent: { status: 'forgotten', kind: 'all' },
+        ledger: { count: 0 },
       }
     }
     if (scope === 'last') {
       state.controlTexts.push(raw)
+      state.ledgerOpenUntil = 0
       if (state.pendingConsent) {
         const pending = state.pendingConsent
         state.pendingConsent = null
@@ -279,7 +321,66 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       }
     }
 
-    // 2) An answer to the pending Memory Permission question.
+    // 2) v3 · "그만 전화해 줘" — permanent opt-out, cancels any scheduled callback.
+    if (classifyCallbackOptOut(raw)) {
+      store.setTrait(callerId, 'no_outbound', true)
+      state.controlTexts.push(raw)
+      const canceled = store.cancelScheduledForCaller(callerId, { reason: 'opted_out' })
+      const hadPending = Boolean(state.pendingCallback)
+      state.pendingCallback = null
+      state.awaitingCallbackAnswer = false
+      state.ledgerOpenUntil = 0
+      if (hadPending) store.recordConsent(callerId, { kind: 'callback', status: 'revoked' })
+      return {
+        reply: callbackOptOut(lang),
+        toolCalls: ['set_no_outbound'],
+        consent: { status: 'granted', kind: 'callback_opt_out' },
+        canceledCallbacks: canceled,
+      }
+    }
+
+    // 3) v3 · the answer to a pending callback contract: only '네' schedules anything.
+    if (state.pendingCallback) {
+      const answer = classifyConsent(raw)
+      if (answer) {
+        state.controlTexts.push(raw)
+        const pending = state.pendingCallback
+        state.pendingCallback = null
+        if (answer === 'granted') {
+          const sched = store.scheduleCallback(callerId, {
+            dueAt: pending.dueAt,
+            tz: pending.tz || tz,
+            whenLabel: pending.whenLabel,
+            question: pending.question,
+            questionEn: pending.questionEn,
+            lang,
+            adjustedFrom: pending.adjusted ? 'quiet_hours' : null,
+          })
+          if (!sched.ok) {
+            store.recordConsent(callerId, { kind: 'callback', status: 'denied', reason: sched.error })
+            return {
+              reply: callbackOptOut(lang),
+              toolCalls: ['set_no_outbound'],
+              consent: { status: 'granted', kind: 'callback_opt_out' },
+            }
+          }
+          store.recordConsent(callerId, { kind: 'callback', status: 'granted' })
+          return {
+            reply: callbackConfirmed(pending.whenLabel, lang),
+            toolCalls: ['schedule_callback'],
+            scheduled: { id: sched.record.id, dueAt: sched.record.dueAt, whenLabel: pending.whenLabel, status: 'scheduled' },
+            consent: { status: 'granted', kind: 'callback' },
+          }
+        }
+        store.recordConsent(callerId, { kind: 'callback', status: answer })
+        return { reply: callbackDeclined(lang), toolCalls: [], consent: { status: answer, kind: 'callback' } }
+      }
+      // Not an answer: the contract lapses and nothing is scheduled (default: no call).
+      store.recordConsent(callerId, { kind: 'callback', status: 'unanswered', reason: 'no_answer' })
+      state.pendingCallback = null
+    }
+
+    // 4) An answer to the pending Memory Permission question.
     if (state.pendingConsent) {
       const answer = classifyConsent(raw)
       if (answer) {
@@ -292,19 +393,90 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
       store.recordConsent(callerId, { kind: pending.kind, status: 'unanswered', reason: 'no_answer' })
       if (pending.sourceText) state.declinedTexts.push(pending.sourceText)
     }
+
+    // 5) v3 · R-1 Spoken Consent Ledger — read back by number, delete by number.
+    const led = classifyLedger(raw)
+    if (led?.intent === 'read') {
+      const items = store.listLedger(callerId, { limit: 5 })
+      state.controlTexts.push(raw)
+      state.ledgerOpenUntil = now().getTime() + 15_000
+      return { reply: ledgerSpeech(items, lang), toolCalls: ['read_memory_ledger'], ledger: { count: items.length } }
+    }
+    if (led?.intent === 'forget_index') {
+      const res = store.forgetLedgerIndex(callerId, led.index)
+      state.controlTexts.push(raw)
+      state.ledgerOpenUntil = 0
+      if (!res.ok) {
+        return { reply: ledgerNoSuch(led.index, res.count, lang), toolCalls: [], ledger: { count: res.count } }
+      }
+      scrubHistory(callerId, res.forgetResult?.forgottenTexts || [])
+      state.memoryStack = (state.memoryStack || []).filter((m) => m.text !== res.removed.text)
+      state.lastMemory = state.memoryStack.at(-1) || null
+      state.promiseMade = Boolean(store.getOpenPromise(callerId))
+      return {
+        reply: ledgerDeleted(led.index, res.left, lang),
+        toolCalls: ['forget_memory'],
+        forgotten: { ...res.forgetResult, scope: 'index', index: led.index },
+        ledger: { count: res.left },
+      }
+    }
+
+    // 6) v3 · R-2 Promise Callback — contract first, schedule only after '네'.
+    const cb = detectCallbackRequest(raw, now(), tz)
+    if (cb) {
+      state.controlTexts.push(raw)
+      state.ledgerOpenUntil = 0
+      if (!cb.ok) return { reply: callbackAskTime(lang), toolCalls: [] }
+      const question = extractCallbackQuestion(raw, lang)
+      const questionEn = extractCallbackQuestion(raw, 'en')
+      if (state.pendingCallback) store.recordConsent(callerId, { kind: 'callback', status: 'unanswered', reason: 'replaced' })
+      state.pendingCallback = {
+        dueAt: cb.dueAt.toISOString(),
+        tz: cb.tz || tz,
+        whenLabel: cb.whenLabel,
+        question,
+        questionEn,
+        adjusted: Boolean(cb.adjusted),
+        adjustedFrom: cb.adjustedFrom || null,
+      }
+      return {
+        reply: callbackContract({ whenLabel: cb.whenLabel, question, questionEn, lang, adjusted: cb.adjusted }),
+        toolCalls: ['request_callback_consent'],
+        consent: { status: 'pending', kind: 'callback', dueAt: cb.dueAt.toISOString() },
+      }
+    }
+
+    // 7) v3 · the first real utterance on an outbound call answers its check-in question.
+    if (state.awaitingCallbackAnswer) {
+      state.awaitingCallbackAnswer = false
+      state.controlTexts.push(raw)
+      const outcome = classifyCallbackOutcome(raw)
+      const rec = state.scheduledId ? store.getScheduled(state.scheduledId) : null
+      if (rec) store.updateScheduled(rec.id, { status: 'completed', outcome, completedAt: new Date(now()).toISOString() })
+      state.scheduledId = null
+      const reply = outcome === 'did' ? callbackDid(lang) : outcome === 'didnt' ? callbackDidnt(lang) : callbackUnknown(lang)
+      return { reply, toolCalls: ['callback_outcome'], callbackOutcome: outcome }
+    }
     return null
   }
 
   // ---- opening line -------------------------------------------------------
-  function openCall({ callerId, lang }) {
+  function openCall({ callerId, lang, scheduledId = '' }) {
     const memory = store.getMemory(callerId)
     const traitLang = memory.traits?.language === 'en' ? 'en' : memory.traits?.language === 'ko' ? 'ko' : null
+    // v3 · an outbound call made for a Promise Callback opens with the promise.
+    let rec = scheduledId ? store.getScheduled(scheduledId) : null
+    if (rec && rec.callerId !== callerId) rec = null
+    const activeRec = rec && (rec.status === 'scheduled' || rec.status === 'calling') ? rec : null
+    if (activeRec && activeRec.status === 'scheduled') store.updateScheduled(activeRec.id, { status: 'calling' })
     // An explicit English request or an English profile wins; otherwise Korean.
-    const effectiveLang = lang === 'en' || traitLang === 'en' ? 'en' : 'ko'
+    const effectiveLang = lang === 'en' || traitLang === 'en' || activeRec?.lang === 'en' ? 'en' : 'ko'
     const promise = store.getOpenPromise(callerId)
     let text
     let greetingPromised = false
-    if (promise) {
+    if (activeRec) {
+      text = callbackGreeting(activeRec, effectiveLang)
+    } else if (promise) {
       store.markPromiseAsked(promise.id)
       text = promiseGreeting(promise.text, effectiveLang)
       greetingPromised = true
@@ -324,10 +496,14 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
     state.promiseMade = false
     state.greetingPromised = greetingPromised
     state.pendingConsent = null
+    state.pendingCallback = null
     state.lastMemory = null
     state.memoryStack = []
     state.declinedTexts = []
     state.controlTexts = []
+    state.ledgerOpenUntil = 0
+    state.scheduledId = activeRec ? activeRec.id : null
+    state.awaitingCallbackAnswer = Boolean(activeRec)
     callState.set(callerId, state)
     const call = store.startCall(callerId)
     return {
@@ -583,6 +759,10 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
           ...(control.savedPromise ? { savedPromise: control.savedPromise } : {}),
           ...(control.consent ? { consent: control.consent } : {}),
           ...(control.forgotten ? { forgotten: control.forgotten } : {}),
+          ...(control.ledger ? { ledger: control.ledger } : {}),
+          ...(control.scheduled ? { scheduled: control.scheduled } : {}),
+          ...(control.callbackOutcome ? { callbackOutcome: control.callbackOutcome } : {}),
+          ...(control.canceledCallbacks != null ? { canceledCallbacks: control.canceledCallbacks } : {}),
         }
         return
       }
@@ -631,6 +811,26 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
         pushHistory(callerId, 'assistant', out.reply)
         return { text: out.reply, consent: out.consent }
       }
+      // v3 · R-1: right after Haru read the ledger (15 s window), 1–5 deletes that item.
+      if (state?.ledgerOpenUntil && now().getTime() < state.ledgerOpenUntil && /^[1-5]$/.test(d)) {
+        state.controlTexts?.push(`[dtmf ${d}]`)
+        state.ledgerOpenUntil = 0
+        const res = store.forgetLedgerIndex(callerId, Number(d))
+        if (!res.ok) {
+          const noSuch = ledgerNoSuch(Number(d), res.count, effectiveLang)
+          pushHistory(callerId, 'user', `[dtmf ${d}]`)
+          pushHistory(callerId, 'assistant', noSuch)
+          return { text: noSuch, ledger: { count: res.count } }
+        }
+        scrubHistory(callerId, res.forgetResult?.forgottenTexts || [])
+        state.memoryStack = (state.memoryStack || []).filter((m) => m.text !== res.removed.text)
+        state.lastMemory = state.memoryStack.at(-1) || null
+        state.promiseMade = Boolean(store.getOpenPromise(callerId))
+        const deleted = ledgerDeleted(Number(d), res.left, effectiveLang)
+        pushHistory(callerId, 'user', `[dtmf ${d}]`)
+        pushHistory(callerId, 'assistant', deleted)
+        return { text: deleted, ledger: { count: res.left } }
+      }
       const text = dtmfAnswer(d, effectiveLang)
       if (!text) return { text: '' }
       pushHistory(callerId, 'assistant', text)
@@ -652,7 +852,12 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
 
     /** The held memory candidate waiting for the caller's answer (if any). */
     getPendingConsent(callerId) {
-      return callState.get(callerId)?.pendingConsent || null
+      const state = callState.get(callerId)
+      if (!state) return null
+      if (state.pendingConsent) return state.pendingConsent
+      if (state.pendingCallback) return { kind: 'callback', ...state.pendingCallback }
+      if (state.awaitingCallbackAnswer) return { kind: 'callback_answer' }
+      return null
     },
 
     /** Called when the call ends: summarise into memory and close the call log. */
@@ -664,6 +869,11 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
         store.recordConsent(callerId, { kind: state.pendingConsent.kind, status: 'unanswered', reason: 'no_answer' })
         if (state.pendingConsent.sourceText) state.declinedTexts.push(state.pendingConsent.sourceText)
         state.pendingConsent = null
+      }
+      if (save && state?.pendingCallback) {
+        // No '네' before hang-up = no call is scheduled.
+        store.recordConsent(callerId, { kind: 'callback', status: 'unanswered', reason: 'no_answer' })
+        state.pendingCallback = null
       }
       const declined = state?.declinedTexts || []
       const control = state?.controlTexts || []
@@ -717,6 +927,11 @@ export function createDj({ store, clips, llm = null, publicBaseUrl = '', now = (
         openPromise: promises.find((p) => p.status === 'open') || null,
         pendingConsent: pending ? { kind: pending.kind, text: pending.text, due_on: pending.due_on || null, askedAt: pending.askedAt || null } : null,
         consents: store.listConsents(callerId, { limit: 10 }),
+        ledger: store.listLedger(callerId, { limit: 20 }).map((row, i) => ({ ...row, index: i + 1 })),
+        scheduled: store
+          .listScheduled({ callerId })
+          .filter((r) => r.status === 'scheduled' || r.status === 'calling')
+          .map((r) => ({ id: r.id, dueAt: r.dueAt, whenLabel: r.whenLabel, question: r.question, status: r.status, attempts: r.attempts, maxAttempts: r.maxAttempts })),
         call: state
           ? {
               lang: state.lang,

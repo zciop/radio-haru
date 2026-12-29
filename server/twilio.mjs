@@ -50,10 +50,18 @@ export function buildConversationRelayTwiml({
   turnDetection = 'true',
   speechTimeout = '1800',
   interruptible = 'any',
+  customParameters = null,
 }) {
   const params = []
   if (caller) params.push(`      <Parameter name="caller" value="${escapeXml(caller)}" />`)
   params.push(`      <Parameter name="lang" value="${escapeXml(lang)}" />`)
+  if (customParameters && typeof customParameters === 'object') {
+    for (const [name, value] of Object.entries(customParameters)) {
+      if (value === '' || value == null) continue
+      if (name === 'caller' || name === 'lang') continue
+      params.push(`      <Parameter name="${escapeXml(name)}" value="${escapeXml(value)}" />`)
+    }
+  }
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<Response>',

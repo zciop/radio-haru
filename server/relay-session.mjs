@@ -23,6 +23,27 @@ import {
   tokenizeText,
 } from './recovery.mjs'
 import { classifyConsent } from './consent.mjs'
+import { computeResume, resumeLine } from './thread-hold.mjs'
+
+const CONTROL_TOOLS = new Set([
+  'forget_caller',
+  'forget_pending',
+  'forget_memory',
+  'save_promise',
+  'save_observation',
+  'schedule_callback',
+  'callback_outcome',
+  'set_no_outbound',
+  'read_memory_ledger',
+])
+const CONTROL_CONSENT = new Set(['granted', 'session_only', 'denied', 'revoked', 'forgotten', 'pending'])
+
+/** Was this turn handled by the deterministic control gate (not a normal reply)? */
+function isControlMeta(ev) {
+  if (Array.isArray(ev.toolCalls) && ev.toolCalls.some((t) => CONTROL_TOOLS.has(t))) return true
+  if (ev.savedPromise) return true
+  return CONTROL_CONSENT.has(ev.consent?.status)
+}
 
 export function createRelaySession({
   send,
@@ -30,6 +51,7 @@ export function createRelaySession({
   config,
   sessionInfo = {},
   makeSilence,
+  metrics = null,
   logger = console,
   now = () => Date.now(),
   schedule = (fn, ms) => setTimeout(fn, ms),
@@ -55,6 +77,9 @@ export function createRelaySession({
   let deadlineAt = null
   let armedDelayMs = null
   const recoveryLog = []
+  // v3 · thread-hold: what Haru had said this turn, and the one-shot resume line.
+  let spokenThisTurn = ''
+  let pendingResume = null
 
   // ---- call time safety cap (cost safety) --------------------------------
   // Soft wrap-up line at softWrapSeconds (default 240 s), warm close + end at
@@ -212,6 +237,9 @@ export function createRelaySession({
         openPromise: data.openPromise,
         pendingConsent: data.pendingConsent || null,
         consents: data.consents || [],
+        ledger: data.ledger || [],
+        scheduled: data.scheduled || [],
+        metrics: metrics ? metrics.snapshot() : null,
         call: data.call,
         callTime: callTimeInfo(),
         at: nowMs(),
@@ -231,6 +259,7 @@ export function createRelaySession({
   function logRecovery(nextStage, reason, keyword = '') {
     recoveryLog.push({ stage: nextStage, reason: reason || 'silence', keyword: keyword || '', at: nowMs() })
     while (recoveryLog.length > 12) recoveryLog.shift()
+    metrics?.markRecovery(nextStage)
   }
 
   function handleStage(nextStage, reason = 'silence') {
@@ -318,15 +347,20 @@ export function createRelaySession({
     let fullText = ''
     const plays = []
     let spoke = false
+    let controlTurn = false
+    spokenThisTurn = ''
+    metrics?.beginTurn()
     try {
       for await (const ev of dj.stream({ callerId, text: raw, lang, signal: controller.signal })) {
         if (ev.type === 'text') {
           if (!spoke) {
             spoke = true
+            metrics?.firstToken()
             mic = 'speaking'
             emitHud('haru_speaking')
           }
           fullText += ev.token
+          spokenThisTurn += ev.token
           sendJson({ type: 'text', token: ev.token, last: false })
         } else if (ev.type === 'play') {
           plays.push(ev)
@@ -337,6 +371,8 @@ export function createRelaySession({
             langSource = 'auto'
             emitHud('language')
           }
+        } else if (ev.type === 'meta') {
+          if (isControlMeta(ev)) controlTurn = true
         }
       }
     } catch (err) {
@@ -345,7 +381,23 @@ export function createRelaySession({
     if (controller.signal.aborted) return
     currentAbort = null
 
+    // v3 · thread-hold: answer the interruption first, then finish the thought (once).
+    if (pendingResume) {
+      if (controlTurn) {
+        pendingResume = null
+      } else {
+        const extra = resumeLine(pendingResume, lang)
+        pendingResume = null
+        for (const token of tokenizeText(extra)) {
+          fullText += token
+          sendJson({ type: 'text', token, last: false })
+        }
+        metrics?.markResume()
+      }
+    }
+
     sendJson({ type: 'text', token: '', last: true })
+    metrics?.endTurn()
     if (fullText) lastHaruText = fullText
     for (const p of plays) {
       sendJson({ type: 'play', source: p.source, title: p.title, interruptible: true, preemptible: true })
@@ -374,14 +426,18 @@ export function createRelaySession({
         langSource = 'explicit'
       }
       convId = msg.sessionId || convId
+      const scheduledId = msg.customParameters?.scheduled || msg.customParameters?.scheduledId || ''
+      metrics?.markSetup()
       mic = 'thinking'
-      const out = dj.openCall({ callerId, lang: explicit || lang })
+      const out = dj.openCall({ callerId, lang: explicit || lang, scheduledId })
       lang = out.lang || lang
       callNumber = out.callNumber || 1
       if (explicit && out.lang === explicit) langSource = 'explicit'
       else if (out.profileLang && out.profileLang === out.lang) langSource = 'profile'
+      else if (out.lang === 'en' && explicit !== 'ko') langSource = out.lang === 'en' ? 'explicit' : langSource
       else if (!explicit) langSource = 'default'
       sendText(out.text)
+      metrics?.markGreeting()
       mic = 'listening'
       silence.start(convId)
       beginCountdown(0)
@@ -413,8 +469,14 @@ export function createRelaySession({
     }
 
     if (type === 'interrupt') {
+      // v3 · thread-hold: remember the interrupted tail (one-shot, ≤70 chars).
+      const resume = computeResume(spokenThisTurn, msg.utteranceUntilInterrupt || '', lang)
+      if (resume && !pendingResume) pendingResume = resume
+      metrics?.endInterruptedTurn()
+      metrics?.markInterrupt()
       currentAbort?.abort()
       currentAbort = null
+      spokenThisTurn = ''
       silence.reset(convId)
       expectingConfirm = false
       pendingKeyword = ''

@@ -18,6 +18,9 @@ import { createDj } from './dj.mjs'
 import { createOpenAiLlm } from './llm.mjs'
 import { createSilenceTimer } from './silence-timer.mjs'
 import { createRelaySession } from './relay-session.mjs'
+import { createMetrics } from './metrics.mjs'
+import { createScheduler } from './scheduler.mjs'
+import { createOutboundAdapter } from './outbound.mjs'
 import {
   buildConversationRelayTwiml,
   buildSmsTwiml,
@@ -91,7 +94,38 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
     llm,
     publicBaseUrl: () => config.publicBaseUrl,
     logger: console,
+    tz: config.tz,
   })
+
+  // v3 · measurable relay craft + Promise Callback scheduler (relay runtime).
+  const metrics = createMetrics()
+  const outbound = createOutboundAdapter({ config })
+  const scheduler = createScheduler({ store, outbound, config, logger: console, tz: config.tz, intervalMs: config.schedulerIntervalMs })
+
+  // HARU_RUNTIME=tac — the same brain on Twilio Agent Connect (adapter; see server/tac.mjs).
+  if (config.runtime === 'tac') {
+    const { startTacRuntime } = await import('./tac.mjs')
+    const tac = await startTacRuntime({ config, dj, store, scheduler, metrics, logger: console })
+    if (config.schedulerEnabled) scheduler.start()
+    return {
+      runtime: 'tac',
+      port: config.port,
+      url: `http://${config.host}:${config.port}`,
+      config,
+      store,
+      dj,
+      llm,
+      clips,
+      scheduler,
+      metrics,
+      outbound,
+      tac,
+      close: async () => {
+        scheduler.stop()
+        await tac.close?.()
+      },
+    }
+  }
 
   function serveStatic(res, filePath) {
     if (!existsSync(filePath) || !statSync(filePath).isFile()) {
@@ -124,7 +158,17 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
           publicDomain: config.publicDomain || null,
           silenceDelaysMs: config.silenceDelays,
           callCap: { maxCallSeconds: config.maxCallSeconds, softWrapSeconds: config.softWrapSeconds },
+          runtime: config.runtime,
+          tz: config.tz,
+          metricsSource: config.metricsSource,
+          schedulerEnabled: config.schedulerEnabled,
         })
+      }
+
+      // v3 · measured relay craft. Server-side numbers only, labelled by source
+      // (local-simulator | relay | tac). Nothing is published before a real call.
+      if (req.method === 'GET' && path === '/api/metrics') {
+        return sendJson(res, 200, { ok: true, source: config.metricsSource, ...metrics.snapshot() })
       }
 
       if (req.method === 'GET' && path === '/api/onair') {
@@ -138,6 +182,8 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
           memory: store.getMemory(caller),
           promise: store.getOpenPromise(caller),
           promises: store.listPromises({ callerId: caller, limit: 5 }),
+          ledger: store.listLedger(caller, { limit: 20 }),
+          scheduled: store.listScheduled({ callerId: caller }),
         })
       }
 
@@ -172,6 +218,8 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
         }
 
         if (path === '/twiml') {
+          metrics.markTwiml()
+          const scheduled = url.searchParams.get('scheduled') || params.scheduled || ''
           const host = req.headers.host || `localhost:${config.port}`
           const wsUrl = config.publicDomain
             ? `wss://${config.publicDomain}/ws`
@@ -195,8 +243,9 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
             lang,
             language: lang === 'en' ? config.languageEn : config.language,
             ttsProvider: config.ttsProvider,
-            voice: config.voice,
+            voice: lang === 'en' ? config.voiceEn || config.voice : config.voice,
             speechTimeout: config.speechTimeout,
+            customParameters: scheduled ? { scheduled: String(scheduled) } : null,
           })
           res.writeHead(200, { 'content-type': 'text/xml; charset=utf-8' })
           res.end(xml)
@@ -214,10 +263,20 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
         }
 
         // /conversation-relay-callback — call status / handoff events.
+        const callSid = params.CallSid || params.callSid || params.conversationId || ''
+        const callStatus = String(params.CallStatus || params.callStatus || '').toLowerCase()
         console.log('conversation_relay_callback', {
           status: params.type || params.event || params.CallStatus || 'event',
-          conversationId: params.conversationId || params.CallSid || null,
+          conversationId: callSid || null,
         })
+        if (callSid && callStatus) {
+          await scheduler.onCallStatus({
+            callSid,
+            callStatus,
+            callDuration: Number(params.CallDuration || params.callDuration || 0),
+            isUnreached: ['busy', 'no-answer', 'failed', 'canceled'].includes(callStatus),
+          })
+        }
         return sendJson(res, 200, { ok: true })
       }
 
@@ -275,6 +334,7 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
         hud: q.get('hud') === '1',
       },
       makeSilence: (opts) => createSilenceTimer(opts),
+      metrics,
       logger: console,
     })
 
@@ -299,6 +359,8 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
   const port = typeof address === 'object' && address ? address.port : config.port
   if (!config.publicDomain) config.publicBaseUrl = `http://localhost:${port}`
 
+  if (config.schedulerEnabled) scheduler.start()
+
   return {
     server,
     wss,
@@ -309,8 +371,12 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
     dj,
     llm,
     clips,
+    scheduler,
+    metrics,
+    outbound,
     close: () =>
       new Promise((resolvePromise) => {
+        scheduler.stop()
         for (const client of wss.clients) {
           try {
             client.terminate()

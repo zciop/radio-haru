@@ -229,6 +229,16 @@
   @keyframes ring { 0% { transform: scale(.92); opacity: .8; } 100% { transform: scale(1.3); opacity: 0; } }
   @keyframes langPop { 0% { transform: scale(1.35); box-shadow: 0 0 0 6px rgba(244, 181, 95, .3); } 100% { transform: none; box-shadow: none; } }
   @keyframes flashIn { 0% { background: rgba(244, 181, 95, .38); border-color: rgba(244, 181, 95, .7); transform: translateY(-2px); } 100% { background: rgba(255, 255, 255, .035); border-color: transparent; transform: none; } }
+  .metrics-line { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; padding: 0 6px; }
+  .ledger-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .ledger-list li { display: flex; gap: 8px; align-items: baseline; font-size: 13px; padding: 8px 10px; border-radius: 10px; background: rgba(255,255,255,.03); }
+  .ledger-list li b { color: var(--green); min-width: 16px; }
+  .ledger-list li .kind { font-size: 11px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+  .ledger-empty { font-size: 12.5px; color: var(--dim); }
+  .sched-box { padding: 12px 13px; border-radius: 14px; background: rgba(141, 180, 255, .08); border: 1px solid rgba(141, 180, 255, .28); font-size: 13px; }
+  .sched-box .sched-when { font-weight: 800; font-size: 15px; }
+  .sched-box .sched-q { color: var(--muted); margin-top: 3px; }
+  .sched-box .sched-meta { font-size: 11.5px; color: var(--dim); margin-top: 5px; }
   @keyframes promisePop { 0% { box-shadow: 0 0 0 0 rgba(244, 181, 95, .55); transform: scale(.985); } 30% { transform: scale(1.012); } 100% { box-shadow: 0 0 0 18px rgba(244, 181, 95, 0); transform: none; } }
 </style>
 </head>
@@ -244,6 +254,7 @@
     </div>
     <div class="top-actions">
       <span class="conn-pill" id="conn">연결 안 됨</span>
+      <span class="metrics-line" id="metricsLine" title="서버 측 응답 시간만 잽니다 (Twilio STT/TTS 제외) · 실통화 전 수치입니다">—</span>
       <a class="ghost-link" href="/onair" target="_blank" rel="noopener">ON AIR 페이지 ↗</a>
     </div>
   </header>
@@ -353,6 +364,16 @@
         </div>
         <div id="consentBox"></div>
         <div id="promises"></div>
+        <div id="scheduledBox"></div>
+      </div>
+
+      <div class="panel hud-card">
+        <div class="card-head">
+          <h2>기억 원장 <span>MEMORY LEDGER · SPOKEN CONSENT</span></h2>
+          <span class="count" id="ledgerCount">0</span>
+        </div>
+        <ul class="ledger-list" id="ledgerList"></ul>
+        <p class="hud-note" style="padding:0">“네”라고 동의한 것만 오래된 → 새 순으로 번호가 붙습니다. “뭐 기억하고 있어?” → 번호로 낭독, “첫 번째 지워” 또는 원장 직후 키패드 1–5 → 즉시 삭제. 이 턴은 모델을 거치지 않아요.</p>
       </div>
 
       <div class="panel hud-card">
@@ -421,7 +442,7 @@
   let lastChipLang = ''
   let memBootstrapped = false
   const flashUntil = { obs: new Map(), sum: new Map(), trait: new Map(), promise: new Map(), asked: new Map() }
-  const renderKeys = { mem: '', promise: '', recovery: '', consent: '' }
+  const renderKeys = { mem: '', promise: '', recovery: '', consent: '', ledger: '', scheduled: '', metrics: '' }
 
   const LANG_SOURCE_LABEL = { auto: '발화에서 자동 전환', explicit: '명시 선택', profile: '저장된 언어 프로필', default: '기본값' }
   const MIC_LABEL = {
@@ -598,6 +619,9 @@
       openPromise: null,
       pendingConsent: null,
       consents: [],
+      ledger: [],
+      scheduled: [],
+      metrics: null,
       call: null,
       callTime: null,
       at: Date.now(),
@@ -697,7 +721,61 @@
     if (rKey !== renderKeys.recovery) { renderKeys.recovery = rKey; renderRecovery(s) }
     const cKey = JSON.stringify([s.pendingConsent, s.consents, s.lang])
     if (cKey !== renderKeys.consent) { renderKeys.consent = cKey; renderConsent(s) }
+    const lKey = JSON.stringify([s.ledger || [], s.lang])
+    if (lKey !== renderKeys.ledger) { renderKeys.ledger = lKey; renderLedger(s) }
+    const schKey = JSON.stringify([s.scheduled || [], s.lang])
+    if (schKey !== renderKeys.scheduled) { renderKeys.scheduled = schKey; renderScheduled(s) }
+    const mKey = JSON.stringify(s.metrics || null)
+    if (mKey !== renderKeys.metrics) { renderKeys.metrics = mKey; renderMetrics(s) }
     updateCallCap()
+  }
+
+  // ------------------------------------------------------------------ render: v3 ledger / callback / metrics
+  function renderLedger(s) {
+    const list = s.ledger || []
+    const ul = $('ledgerList')
+    const count = $('ledgerCount')
+    if (count) count.textContent = String(list.length)
+    if (!ul) return
+    ul.innerHTML = ''
+    if (list.length === 0) {
+      const li = el('li', 'ledger-empty', s.lang === 'en' ? 'Nothing kept right now.' : '지금은 기억하고 있는 게 없어요.')
+      ul.appendChild(li)
+      return
+    }
+    list.forEach((row, i) => {
+      const li = el('li', '')
+      li.appendChild(el('b', '', String(row.index || i + 1)))
+      li.appendChild(el('span', 'text', row.text))
+      li.appendChild(el('span', 'kind', row.kind === 'promise' ? 'promise · granted' : 'observation · granted'))
+      ul.appendChild(li)
+    })
+  }
+
+  function renderScheduled(s) {
+    const box = $('scheduledBox')
+    if (!box) return
+    const list = s.scheduled || []
+    box.innerHTML = ''
+    if (list.length === 0) return
+    const rec = list[0]
+    const el2 = el('div', 'sched-box')
+    const when = rec.whenLabel ? (s.lang === 'en' ? rec.whenLabel.en : rec.whenLabel.ko) : rec.dueAt
+    el2.appendChild(el('div', 'sched-when', `PROMISE CALLBACK · ${when}`))
+    el2.appendChild(el('div', 'sched-q', `“${rec.question || ''}”`))
+    el2.appendChild(el('div', 'sched-meta', `${rec.status} · attempts ${rec.attempts}/${rec.maxAttempts} · due ${new Date(rec.dueAt).toLocaleString()}`))
+    box.appendChild(el2)
+  }
+
+  function renderMetrics(s) {
+    const line = $('metricsLine')
+    if (!line) return
+    const m = s.metrics
+    if (!m) { line.textContent = 'metrics —'; return }
+    const ft = m.promptToFirstTokenMs || {}
+    const it = m.interruptToNextTokenMs || {}
+    const fmt = (v) => (v == null ? '—' : `${Math.round(v * 10) / 10} ms`)
+    line.textContent = `first-token p50 ${fmt(ft.p50)} · p95 ${fmt(ft.p95)} (n=${ft.n || 0}) · interrupt→next ${fmt(it.p50)} (n=${it.n || 0}) · interrupts ${m.interrupts || 0} · resumes ${m.resumes || 0} · server-side, local simulator`
   }
 
   // ------------------------------------------------------------------ render: status

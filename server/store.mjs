@@ -54,11 +54,13 @@ export function createStore(dataDir) {
     memory: join(dataDir, 'memory.json'),
     promises: join(dataDir, 'promises.json'),
     calls: join(dataDir, 'calls.json'),
+    scheduled: join(dataDir, 'scheduled_calls.json'),
   }
 
   let memoryCache = null
   let promisesCache = null
   let callsCache = null
+  let scheduledCache = null
 
   function loadMemory() {
     if (!memoryCache) memoryCache = readJson(files.memory, { profiles: {} })
@@ -84,6 +86,14 @@ export function createStore(dataDir) {
   function saveCalls() {
     writeJson(files.calls, callsCache)
   }
+  function loadScheduled() {
+    if (!scheduledCache) scheduledCache = readJson(files.scheduled, { calls: [] })
+    if (!Array.isArray(scheduledCache.calls)) scheduledCache.calls = []
+    return scheduledCache
+  }
+  function saveScheduled() {
+    writeJson(files.scheduled, scheduledCache)
+  }
 
   function ensureProfile(callerId) {
     const db = loadMemory()
@@ -95,17 +105,19 @@ export function createStore(dataDir) {
         observations: [],
         summaries: [],
         consents: [],
+        ledger: [],
         callCount: 0,
         createdAt: new Date().toISOString(),
         lastCallAt: null,
       }
     }
     if (!Array.isArray(db.profiles[callerId].consents)) db.profiles[callerId].consents = []
+    if (!Array.isArray(db.profiles[callerId].ledger)) db.profiles[callerId].ledger = []
     return db.profiles[callerId]
   }
 
   function emptyForgetResult() {
-    return { forgotten: false, promisesForgotten: 0, observationsRemoved: 0, summariesRemoved: 0, callsScrubbed: 0, forgottenTexts: [] }
+    return { forgotten: false, promisesForgotten: 0, observationsRemoved: 0, summariesRemoved: 0, callsScrubbed: 0, ledgerRemoved: 0, forgottenTexts: [] }
   }
 
   // An observation is stored in a short past-tense form ("화요일이 힘들었다") while
@@ -136,7 +148,10 @@ export function createStore(dataDir) {
   // scrub every place the content could resurface (summaries, call log).
   function forgetMemory(callerId, { kind = null, text = null, sourceText = null, promiseId = null } = {}) {
     const res = emptyForgetResult()
-    const needles = [...new Set([text, sourceText].filter((x) => typeof x === 'string' && x.trim()))]
+    const baseNeedles = [...new Set([text, sourceText].filter((x) => typeof x === 'string' && x.trim()))]
+    // Past-tense observations ("화요일이 힘들었다") quote a summary written from the
+    // caller's own sentence ("화요일이 힘들었어요") — a stem needle closes the gap.
+    const needles = [...new Set([...baseNeedles, ...baseNeedles.flatMap((n) => stemNeedles(n))])]
     const p = ensureProfile(callerId)
 
     // 1) promises — content is replaced with an empty tombstone
@@ -195,8 +210,24 @@ export function createStore(dataDir) {
       if (cChanged) saveCalls()
     }
 
+    // 5) v3 · the spoken consent ledger: the same row disappears by number
+    if (Array.isArray(p.ledger) && p.ledger.length) {
+      const lBefore = p.ledger.length
+      p.ledger = p.ledger.filter((row) => {
+        if (promiseId && row.promiseId === promiseId) return false
+        if (needles.some((n) => n && typeof row.text === 'string' && (row.text === n || row.text.includes(n) || n.includes(row.text)))) return false
+        return true
+      })
+      res.ledgerRemoved = lBefore - p.ledger.length
+    }
+
     res.forgottenTexts = needles
-    res.forgotten = res.promisesForgotten > 0 || res.observationsRemoved > 0 || res.summariesRemoved > 0 || res.callsScrubbed > 0
+    res.forgotten =
+      res.promisesForgotten > 0 ||
+      res.observationsRemoved > 0 ||
+      res.summariesRemoved > 0 ||
+      res.callsScrubbed > 0 ||
+      res.ledgerRemoved > 0
     saveMemory()
     return res
   }
@@ -364,6 +395,7 @@ export function createStore(dataDir) {
       res.forgottenTexts = [...new Set([...p.observations, ...p.summaries])]
       p.observations = []
       p.summaries = []
+      p.ledger = []
       p.traits = {}
       p.language = 'ko'
       p.callCount = 0
@@ -377,6 +409,12 @@ export function createStore(dataDir) {
       cdb.calls = cdb.calls.filter((c) => c.callerIdMasked !== masked)
       res.callsScrubbed = before - cdb.calls.length
       saveCalls()
+      // v3 · scheduled callback promises are forgotten too
+      const sdb = loadScheduled()
+      const sBefore = sdb.calls.length
+      sdb.calls = sdb.calls.filter((c) => c.callerId !== callerId)
+      res.scheduledRemoved = sBefore - sdb.calls.length
+      saveScheduled()
       saveMemory()
       res.forgotten = true
       return res
@@ -453,10 +491,127 @@ export function createStore(dataDir) {
       return { promises, calls: recentCalls, generatedAt: new Date().toISOString() }
     },
 
+    // ---- v3 · R-1 Spoken Consent Ledger (only what the caller said yes to) ----
+    addLedgerMemory(callerId, { kind = 'observation', text, lang = 'ko', callSid = null, promiseId = null } = {}) {
+      const clean = String(text || '').trim()
+      if (!clean) return null
+      const p = ensureProfile(callerId)
+      const row = {
+        id: `l_${Date.now()}_${Math.floor(Math.random() * 1e4)}`,
+        kind: kind === 'promise' ? 'promise' : 'observation',
+        text: clean,
+        lang: lang === 'en' ? 'en' : 'ko',
+        grantedAt: new Date().toISOString(),
+        callSid: callSid || null,
+        promiseId: promiseId || null,
+      }
+      p.ledger.push(row)
+      while (p.ledger.length > 20) p.ledger.shift()
+      saveMemory()
+      return { ...row }
+    },
+
+    /** Oldest → newest copy of the ledger; `limit` returns the newest N of them. */
+    listLedger(callerId, { limit = 5 } = {}) {
+      const db = loadMemory()
+      const p = db.profiles[callerId]
+      const rows = Array.isArray(p?.ledger) ? p.ledger : []
+      const slice = limit == null ? rows : rows.slice(-limit)
+      return slice.map((r) => ({ ...r }))
+    },
+
+    /** "첫 번째 지워" — delete the 1-based item of the ledger that was read out. */
+    forgetLedgerIndex(callerId, index1) {
+      const p = ensureProfile(callerId)
+      const window = p.ledger.slice(-5).map((r) => ({ ...r }))
+      const n = Number(index1)
+      const target = Number.isInteger(n) && n >= 1 ? window[n - 1] : null
+      if (!target) return { ok: false, error: 'no_such_index', count: window.length }
+      const forgetResult = forget(callerId, {
+        kind: target.kind,
+        text: target.text,
+        promiseId: target.promiseId || null,
+      })
+      p.ledger = p.ledger.filter((r) => r.id !== target.id)
+      saveMemory()
+      return { ok: true, removed: { ...target }, left: p.ledger.length, forgetResult }
+    },
+
+    // ---- v3 · R-2 scheduled callback promises (scheduled_calls.json) ----
+    scheduleCallback(callerId, { dueAt, tz = 'Asia/Seoul', whenLabel = null, question = '', questionEn = '', lang = 'ko', adjustedFrom = null, maxAttempts = 2 } = {}) {
+      const p = ensureProfile(callerId)
+      if (p.traits?.no_outbound) return { ok: false, error: 'outbound_opt_out' }
+      const db = loadScheduled()
+      for (const row of db.calls) {
+        if (row.callerId === callerId && (row.status === 'scheduled' || row.status === 'calling')) row.status = 'superseded'
+      }
+      const due = dueAt instanceof Date ? dueAt : new Date(dueAt)
+      const record = {
+        id: `sc_${Date.now()}_${db.calls.length + 1}_${Math.floor(Math.random() * 1e4)}`,
+        callerId,
+        dueAt: due.toISOString(),
+        tz,
+        whenLabel: whenLabel && typeof whenLabel === 'object' ? { ...whenLabel } : { ko: String(whenLabel || ''), en: String(whenLabel || '') },
+        question: String(question || ''),
+        questionEn: String(questionEn || ''),
+        lang: lang === 'en' ? 'en' : 'ko',
+        status: 'scheduled',
+        attempts: 0,
+        maxAttempts,
+        lastAttemptAt: null,
+        retryAt: null,
+        callSid: '',
+        outcome: null,
+        adjustedFrom: adjustedFrom || null,
+        createdAt: new Date().toISOString(),
+        completedAt: null,
+      }
+      db.calls.push(record)
+      saveScheduled()
+      return { ok: true, record: { ...record } }
+    },
+
+    listScheduled({ callerId = null, status = null } = {}) {
+      const db = loadScheduled()
+      return db.calls
+        .filter((r) => (callerId ? r.callerId === callerId : true))
+        .filter((r) => (status ? r.status === status : true))
+        .map((r) => ({ ...r }))
+    },
+
+    getScheduled(id) {
+      const db = loadScheduled()
+      const row = db.calls.find((r) => r.id === id)
+      return row ? { ...row } : null
+    },
+
+    updateScheduled(id, patch = {}) {
+      const db = loadScheduled()
+      const row = db.calls.find((r) => r.id === id)
+      if (!row) return null
+      Object.assign(row, patch)
+      saveScheduled()
+      return { ...row }
+    },
+
+    cancelScheduledForCaller(callerId, { reason = 'canceled' } = {}) {
+      const db = loadScheduled()
+      let count = 0
+      for (const row of db.calls) {
+        if (row.callerId === callerId && (row.status === 'scheduled' || row.status === 'calling')) {
+          row.status = reason
+          count += 1
+        }
+      }
+      if (count) saveScheduled()
+      return count
+    },
+
     _resetForTests() {
       memoryCache = null
       promisesCache = null
       callsCache = null
+      scheduledCache = null
     },
   }
 }

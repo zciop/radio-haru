@@ -1,0 +1,58 @@
+{
+  "kind": "server-side-metrics",
+  "source": "local-simulator",
+  "note": "Server-side prompt→first/last token and interrupt→next-token only. Twilio STT/TTS is outside the server. Local simulator — not end-to-end call latency.",
+  "definitions": {
+    "promptToFirstTokenMs": "final prompt WS frame received → first text token sent (server-side)",
+    "promptToLastTokenMs": "final prompt WS frame received → last:true sent",
+    "interruptToNextTokenMs": "interrupt WS frame received → first token of the next reply",
+    "callConnectMs": "POST /twiml received → WS setup received"
+  },
+  "capturedAt": "2026-12-29T04:29:11.736Z",
+  "twimlStatus": 200,
+  "turnsSent": 12,
+  "interruptCycles": 5,
+  "metrics": {
+    "ok": true,
+    "source": "local-simulator",
+    "since": "2026-12-29T04:29:10.595Z",
+    "turns": 22,
+    "promptToFirstTokenMs": {
+      "n": 22,
+      "p50": 0,
+      "p95": 2,
+      "min": 0,
+      "max": 67
+    },
+    "promptToLastTokenMs": {
+      "n": 22,
+      "p50": 1,
+      "p95": 3,
+      "min": 0,
+      "max": 67
+    },
+    "callConnectMs": {
+      "n": 1,
+      "p50": 11,
+      "p95": 11,
+      "min": 11,
+      "max": 11
+    },
+    "interruptToNextTokenMs": {
+      "n": 5,
+      "p50": 55,
+      "p95": 86,
+      "min": 26,
+      "max": 86
+    },
+    "greetingMs": 2,
+    "interrupts": 5,
+    "resumes": 4,
+    "recoveries": {
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0
+    }
+  }
+}

@@ -22,6 +22,7 @@ import {
   isFailedTurn,
   tokenizeText,
 } from './recovery.mjs'
+import { classifyConsent } from './consent.mjs'
 
 export function createRelaySession({
   send,
@@ -30,6 +31,9 @@ export function createRelaySession({
   sessionInfo = {},
   makeSilence,
   logger = console,
+  now = () => Date.now(),
+  schedule = (fn, ms) => setTimeout(fn, ms),
+  cancel = (handle) => clearTimeout(handle),
 }) {
   let callerId = sessionInfo.callerId || 'demo-caller'
   const explicitSessionLang = sessionInfo.lang === 'en' || sessionInfo.lang === 'ko' ? sessionInfo.lang : null
@@ -52,6 +56,98 @@ export function createRelaySession({
   let armedDelayMs = null
   const recoveryLog = []
 
+  // ---- call time safety cap (cost safety) --------------------------------
+  // Soft wrap-up line at softWrapSeconds (default 240 s), warm close + end at
+  // maxCallSeconds (default 300 s). MAX_CALL_SECONDS=0 disables the cap.
+  const maxCallMs = Math.max(0, Math.round(Number(config?.maxCallSeconds ?? 300) * 1000))
+  const requestedSoftMs = Math.max(0, Math.round(Number(config?.softWrapSeconds ?? 240) * 1000))
+  const softWrapMs = maxCallMs > 0 ? Math.min(requestedSoftMs, maxCallMs) : requestedSoftMs
+  let callStartedAt = null
+  let softTimer = null
+  let hardTimer = null
+  let softWarned = false
+  let capEnded = false
+
+  function clearCallClock() {
+    if (softTimer != null) cancel(softTimer)
+    if (hardTimer != null) cancel(hardTimer)
+    softTimer = null
+    hardTimer = null
+  }
+
+  function callTimeInfo() {
+    const elapsedMs = callStartedAt != null ? Math.max(0, now() - callStartedAt) : 0
+    return {
+      startedAt: callStartedAt,
+      elapsedSec: Math.round(elapsedMs / 1000),
+      softCapSec: Math.round(softWrapMs / 1000),
+      hardCapSec: Math.round(maxCallMs / 1000),
+      softWarned,
+      remainingMs: callStartedAt != null && maxCallMs > 0 ? Math.max(0, callStartedAt + maxCallMs - now()) : null,
+    }
+  }
+
+  function startCallClock() {
+    clearCallClock()
+    callStartedAt = now()
+    softWarned = false
+    capEnded = false
+    if (maxCallMs <= 0) return
+    if (softWrapMs > 0 && softWrapMs < maxCallMs) {
+      softTimer = schedule(() => {
+        softTimer = null
+        enqueueControl(() => handleSoftWrap())
+      }, softWrapMs)
+    }
+    hardTimer = schedule(() => {
+      hardTimer = null
+      enqueueControl(() => handleHardCap())
+    }, maxCallMs)
+  }
+
+  function enqueueControl(fn) {
+    queue = queue.then(() => fn()).catch((err) => logger.error?.('call_cap_error', err?.message))
+    return queue
+  }
+
+  function handleSoftWrap() {
+    if (closed || softWarned || mic === 'ended') return
+    softWarned = true
+    currentAbort?.abort()
+    currentAbort = null
+    silence.reset(convId)
+    expectingConfirm = false
+    pendingKeyword = ''
+    stage = 0
+    mic = 'thinking'
+    clearCountdown()
+    sendText(dj.callCap({ kind: 'soft', lang }))
+    mic = 'listening'
+    silence.start(convId)
+    beginCountdown(0)
+    emitHud('call_soft_wrap')
+  }
+
+  function handleHardCap() {
+    if (closed || capEnded) return
+    capEnded = true
+    softWarned = true
+    currentAbort?.abort()
+    currentAbort = null
+    silence.reset(convId)
+    expectingConfirm = false
+    pendingKeyword = ''
+    clearCountdown()
+    clearCallClock()
+    stage = 4
+    logRecovery(4, 'call_cap', '')
+    sendText(dj.callCap({ kind: 'hard', lang }))
+    sendJson({ type: 'end' })
+    mic = 'ended'
+    emitHud('call_cap')
+    closeSession({ fromCallCap: true })
+  }
+
   function sendJson(obj) {
     try {
       send(obj)
@@ -61,7 +157,7 @@ export function createRelaySession({
   }
 
   function nowMs() {
-    return Date.now()
+    return now()
   }
 
   function beginCountdown(atStage) {
@@ -114,7 +210,10 @@ export function createRelaySession({
         memory: data.memory,
         promises: data.promises,
         openPromise: data.openPromise,
+        pendingConsent: data.pendingConsent || null,
+        consents: data.consents || [],
         call: data.call,
+        callTime: callTimeInfo(),
         at: nowMs(),
       },
     })
@@ -172,7 +271,11 @@ export function createRelaySession({
   async function handlePrompt(text) {
     const raw = String(text || '').trim()
     if (!raw) return
-    const cls = classifyUtterance(raw, { expectingConfirm, lastHaruText })
+    // While Haru is waiting for a Memory Permission answer, "네 / 오늘만 / 아니요"
+    // are real answers — not backchannels — so they go straight to the DJ.
+    const pendingConsent = dj.getPendingConsent?.(callerId) || null
+    const consentAnswer = pendingConsent ? classifyConsent(raw) : null
+    const cls = consentAnswer ? 'consent' : classifyUtterance(raw, { expectingConfirm, lastHaruText })
 
     if (cls === 'confirm') {
       silence.reset(convId)
@@ -282,6 +385,7 @@ export function createRelaySession({
       mic = 'listening'
       silence.start(convId)
       beginCountdown(0)
+      startCallClock()
       emitHud('call_started')
       return
     }
@@ -354,6 +458,7 @@ export function createRelaySession({
       /* ignore */
     }
     clearCountdown()
+    clearCallClock()
     currentAbort?.abort()
     mic = 'ended'
     try {
@@ -386,6 +491,9 @@ export function createRelaySession({
     },
     get callNumber() {
       return callNumber
+    },
+    get callTime() {
+      return callTimeInfo()
     },
   }
 }

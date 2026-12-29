@@ -2,7 +2,7 @@
 
 **Twilio Voice AI Hackathon 2027 · Track 2: The Voice-First NPC**
 **Narration:** the participant's own voice (English), recorded — no AI-generated narration.
-**Repo:** `github.com/zciop-nk/radio-haru` · **License:** MIT (visible at the top of the repo)
+**Repo:** `github.com/zciop/radio-haru` · **License:** MIT (visible at the top of the repo)
 
 **Hard rules this script is built to satisfy**
 
@@ -57,23 +57,24 @@ and every recovery step she takes, live."
 
 ---
 
-## 0:30 – 0:55 · Call #1 — the promise
+## 0:30 – 0:55 · Call #1 — Memory Permission, then the promise
 
 **PICTURE** Survivor-style audio over the HUD screen recording (or captions over the real call). Key beats:
-Haru asks about the week; the caller says Tuesday was rough; Haru invites one small promise; the caller says
-*"금요일에 산책해 볼게요"*; Haru repeats *"금요일에 산책하기. 제가 기억하고 있을게요. 다음에 또 들려주세요."*
-On the HUD, watch the right side move: the observation `화요일이 힘들었다` and `약속을 했다: 금요일에 산책하기`
-flash into **MEMORY**, and the **PROMISES** card pops in — `금요일에 산책하기 · due Fri`.
+Haru asks about the week; the caller says Tuesday was rough; Haru asks *"화요일이 힘들었다는 말, 기억해 둘까요? 다음에 물어봐도 돼요?"* — the caller says *"네."*; Haru invites one small promise; the caller says
+*"금요일에 산책해 볼게요"*; Haru asks *"금요일에 산책하기. 이거 기억해 둘까요? 다음에 물어봐도 돼요?"* — the caller says *"네."*; Haru answers
+*"제가 기억하고 있을게요. 다음에 또 들려주세요."*
+On the HUD, watch the right side move: the **MEMORY PERMISSION** panel flips `기억 동의 대기` → `기억 허가 ✓`, the observation `화요일이 힘들었다` and `약속을 했다: 금요일에 산책하기`
+flash into **MEMORY**, and the **PROMISES** card pops in — `기억 허가 ✓` · `금요일에 산책하기 · due Fri`. (One line of VO: if the caller said "오늘만" or "아니요" instead, nothing would be saved — and she would never bring it up again.)
 
 **SUBTITLE (cues 2–4)**
-`Tuesday was really rough. / That sounds heavy. Tonight you can take it slow. Want to tell me one thing from today?`
-`I'll take a walk on Friday. / Take a walk on Friday. I'll keep that for you. See you next time.`
+`Tuesday was really rough. / That sounds heavy. Tonight you can take it slow. Want me to remember "Tuesday was rough" and ask you next time?`
+`네. / I'll take a walk on Friday. / A walk on Friday. Want me to remember that? I can ask you next time. / 네. / I'll keep that for you. See you next time.`
 
 **VO** "On Tuesday's call, the caller says the week was rough — and makes one promise: a walk on Friday.
-Haru repeats it, and saves it. The HUD shows the memory being written."
+Before Haru keeps anything, she asks: 'Want me to remember that?' The caller says yes. Haru repeats it, and saves it. The HUD shows the memory being written — and the permission that allowed it."
 
-**ON-SCREEN** `Call #1 · Tuesday 1:42 a.m.` · `save_promise("금요일에 산책하기") → data/promises.json` ·
-`→ kept for the next call`
+**ON-SCREEN** `Call #1 · Tuesday 1:42 a.m.` · `Memory Permission → 네 (yes)` · `save_promise("금요일에 산책하기", consent: granted) → data/promises.json` ·
+`→ kept for the next call — only because she said yes`
 
 ---
 
@@ -166,18 +167,18 @@ cards from three nights. The lamp is switched off. Optional: a two-second flash 
 **VO** "Support bots end with a ticket number. Haru ends with 'see you tomorrow night' — and one small promise
 she'll remember. That's a reason to call back."
 
-**ON-SCREEN** `A ritual, not a support flow` · `Memory used for warmth, never for surveillance`
+**ON-SCREEN** `A ritual, not a support flow` · `Memory used for warmth, never for surveillance` · `Forget it → she forgets`
 
 ---
 
 ## 2:30 – 2:40 · Close
 
 **PICTURE** Title card: a tiny moon + radio wave on a dark navy card.
-URL `github.com/zciop-nk/radio-haru` · a phone icon with the number judges can call.
+URL `github.com/zciop/radio-haru` · a phone icon with the number judges can call.
 
 **VO** "Radio Haru. Call her tonight — she'll remember you tomorrow. Thank you."
 
-**ON-SCREEN** `Radio Haru (하루) — 하루는 여기 있어요.` · `github.com/zciop-nk/radio-haru` · `MIT License` ·
+**ON-SCREEN** `Radio Haru (하루) — 하루는 여기 있어요.` · `github.com/zciop/radio-haru` · `MIT License` ·
 `Twilio Voice AI Hackathon 2027 · Track 2: The Voice-First NPC`
 
 ---
@@ -190,8 +191,8 @@ Times are slots — nudge each cue ±0.5 s to the actual audio. Korean caption (
 | # | Time | Korean audio (as spoken) | English caption on screen |
 |---|---|---|---|
 | 1 | 0:03–0:08 | 여보세요, 하루예요. 오늘 밤은 좀 어떠세요? | Hello, this is Haru. How is your night going? |
-| 2 | 0:32–0:38 | (화요일이 힘들었어요) 많이 힘드셨겠어요. 오늘 밤은 조금 느리게 흘러가도 괜찮아요. 오늘 하루 중에 한 장면만 들려주세요. | That sounds heavy. Tonight you can take it slow. Want to tell me one thing from today? |
-| 3 | 0:42–0:48 | 금요일에 산책할게요. / 금요일에 산책하기. 제가 기억하고 있을게요. 다음에 또 들려주세요. | I'll take a walk on Friday. / Take a walk on Friday. I'll keep that for you. See you next time. |
+| 2 | 0:32–0:38 | (화요일이 힘들었어요) 많이 힘드셨겠어요. 오늘 밤은 조금 느리게 흘러가도 괜찮아요. 화요일이 힘들었다는 말, 기억해 둘까요? 다음에 물어봐도 돼요? | That sounds heavy. Tonight you can take it slow. Want me to remember "Tuesday was rough" and ask you next time? |
+| 3 | 0:42–0:48 | 네. / 금요일에 산책할게요. / 금요일에 산책하기. 이거 기억해 둘까요? 다음에 물어봐도 돼요? / 네. / 제가 기억하고 있을게요. 다음에 또 들려주세요. | Yes. / I'll take a walk on Friday. / A walk on Friday. Want me to remember that? I can ask you next time. / Yes. / I'll keep that for you. See you next time. |
 | 4 | 0:55–1:02 | 여보세요… 금요일에 산책하기라고 하셨잖아요. 갔다 오셨어요? | Hello… you said "take a walk on Friday" — did you make it? |
 | 5 | 1:02–1:05 | 갔다 왔어요! | I did! |
 | 6 | 1:12–1:18 | 오늘은 좀 신나는 걸 듣고 싶어요. / 오늘 밤엔 이 노래로 기분을 좀 올려 볼까요? 오늘 밤의 신청곡, 금요일의 신호등입니다. | I'd like something upbeat. / Let's lift the night with this one. Tonight's request: Friday's Traffic Light. |

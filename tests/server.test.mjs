@@ -142,9 +142,18 @@ test('WebSocket Conversation Relay: call #1 saves promise + plays clip; call #2 
 
     const beforePromise = c1.msgs.length
     c1.send({ type: 'prompt', voicePrompt: '금요일에 산책할게요', last: true })
-    const promiseReply = await c1.waitTurn(beforePromise)
-    assert.match(promiseReply.text, /금요일에 산책하기/)
+    const promiseAsk = await c1.waitTurn(beforePromise)
+    assert.match(promiseAsk.text, /금요일에 산책하기/)
+    assert.match(promiseAsk.text, /기억해 둘까요/)
+    // Memory Permission: held until the caller says yes
+    assert.equal(haru.store.getOpenPromise(CALLER), null)
+
+    const beforeConsent = c1.msgs.length
+    c1.send({ type: 'prompt', voicePrompt: '네', last: true })
+    const consentReply = await c1.waitTurn(beforeConsent)
+    assert.match(consentReply.text, /기억하고 있을게요/)
     assert.equal(haru.store.getOpenPromise(CALLER).text, '금요일에 산책하기')
+    assert.equal(haru.store.getOpenPromise(CALLER).consent, 'granted')
 
     const beforeSong = c1.msgs.length
     c1.send({ type: 'prompt', voicePrompt: '신나는 노래 듣고 싶어요', last: true })
@@ -177,7 +186,7 @@ test('WebSocket Conversation Relay: call #1 saves promise + plays clip; call #2 
   })
 })
 
-test('WebSocket: 3-stage silence recovery ends with warm close + end message', async () => {
+test('WebSocket: 4-stage silence recovery (1→2→3→4) ends with warm close + end message', async () => {
   await withServer({ SILENCE_DELAYS_MS: '80,80,80,80' }, async (haru) => {
     const c = openClient(`${haru.url.replace('http', 'ws')}/ws?caller=%2B15550002222`)
     await c.ready

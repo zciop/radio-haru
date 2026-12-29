@@ -94,7 +94,7 @@ SAVED PROMISE (from our store; may be empty):
 
 ---
 
-## 4. Recovery copy (3-stage silence & misrecognition) — Korean first
+## 4. Recovery copy (4-stage ladder: 1 → 2 → 3 → 4 — three recovery steps + warm close) — Korean first
 
 Tone rule: **Haru is losing the caller on the radio frequency for a second — she is never scolding or robotic.**
 Every line is short enough for TTS (~6–9 s), `interruptible: true`, and ends with an invitation.
@@ -114,7 +114,7 @@ Every line is short enough for TTS (~6–9 s), `interruptible: true`, and ends w
 | 2 | "2번이요 — 오늘 하루 중에 한 장면만 들려주세요." | "Two — tell me one scene from your day." |
 | 3 | "3번이요 — 목소리 듣고 싶다고 하셨죠. 반가워요." | "Three — you just wanted to say hi. Good to hear you." |
 
-**Timing table (implemented in `server/silence-timer.ts`)**
+**Timing table (implemented in `server/silence-timer.mjs`)**
 
 | Event | Timer | Next |
 |---|---|---|
@@ -132,3 +132,40 @@ or is a verbatim repeat of Haru's last word. Everything else is a real answer �
 
 *Note: Conversation Relay prompt messages do not carry an STT confidence score, so misrecognition is detected from
 the text and from the caller's own repair cues ("아니", "다시", "뭐라고?"), not from a numeric threshold.*
+
+---
+
+## 5. Memory Permission — ask before remembering (and forget on the spot)
+
+One rule: **Haru asks before she keeps anything for the next call.** Only "네" is saved. "오늘만" and "아니요" are
+not stored — and never come up again. No answer is the privacy-safe default: not stored.
+
+| Step | What happens | Korean | English |
+|---|---|---|---|
+| Candidate | A promise ("금요일에 산책할게요") or a personal observation ("화요일이 힘들었어요") is held — not written to `data/` | — | — |
+| Question (promise) | Ask permission before saving | "금요일에 산책하기. 이거 기억해 둘까요? 다음에 물어봐도 돼요?" | "A walk on Friday. Want me to remember that? I can ask you next time." |
+| Question (observation) | Empathy + the same permission question | "많이 힘드셨겠어요. 오늘 밤은 조금 느리게 흘러가도 괜찮아요. 화요일이 힘들었다는 말, 기억해 둘까요? 다음에 물어봐도 돼요?" | "That sounds heavy. Tonight you can take it slow. Want me to remember \"Tuesday was rough\" and ask you next time?" |
+| **네 / Yes** | Saved now (`consent: granted`), HUD chip `기억 허가 ✓` | "제가 기억하고 있을게요. 다음에 또 들려주세요." / observation: "네, 그 말 기억해 둘게요. 오늘 하루 중에 한 장면만 들려주세요." | "I'll keep that for you. See you next time." / "I'll keep that for you. Want to tell me one thing from today?" |
+| **오늘만** / Just for tonight | Not stored; excluded from the summary and from call #2's opening | "그건 오늘만 기억할게요. 다음에는 안 물어볼게요." | "Just for tonight — I won't bring it up next time." |
+| **아니요** / No | Not stored | "네, 알겠어요. 적어 두지 않을게요." | "Okay — I won't write that down." |
+| No answer | Not stored (`unanswered`) — hang-up, or the next sentence is something else | — | — |
+| DTMF during the question | 1 = 네 · 2 = 오늘만 · 3 = 아니요 (`server/consent.mjs` → `CONSENT_DTMF`) | same lines as above | same lines as above |
+| **잊어 주세요** / "그거 지워" / "forget that" | Withdraw a pending question (`revoked`) or erase the last stored memory immediately: promise text blanked to a `forgotten` tombstone, matching observations removed, summary/call-log lines scrubbed, in-call transcript replaced by `(forgotten)` | "네, 방금 말씀은 적어 두지 않을게요. 다시는 안 꺼낼게요." | "Done — it's gone. I won't bring it up again." |
+| **다 잊어 줘** / "forget everything" | `store.forgetCaller()` — observations, summaries, traits, promises and call-log rows erased; call count reset; only a content-free `all: forgotten` entry remains | "알겠어요. 오늘 처음 전화하신 것처럼 있을게요." | "Okay. I'll talk to you like it's our first call." |
+
+The consent log (`profiles[caller].consents`) is **content-free**: it stores `{ kind, status, at }` only — never the text of
+a declined or forgotten memory. In OpenAI mode the model's `save_promise` call returns
+`{ saved: false, consent: 'pending', question }` and the promise is written only after the caller's answer (handled
+deterministically in `server/dj.mjs`, so the model cannot skip the question).
+
+---
+
+## 6. Call time safety cap (cost safety)
+
+| When | What Haru does | Korean | English |
+|---|---|---|---|
+| **240 s** (`SOFT_WRAP_SECONDS`) | Soft wrap-up line; the call may continue for 60 more seconds | "오늘은 이 정도면 충분할 것 같아요. 다음에 또 들려주세요." | "Let's leave it there for tonight — this one was a good call." |
+| **300 s** (`MAX_CALL_SECONDS`) | Warm close line + `{ type: 'end' }` (same line as Stage 4) | "오늘은 여기까지 들을게요. 늦은 밤, 잘 쉬세요. 하루는 내일 밤에 또 여기 있을게요." | "Let's leave it there for tonight. Rest well. Haru will be right here tomorrow night." |
+
+`MAX_CALL_SECONDS=0` disables the cap. A pending Memory Permission question at the cap is resolved as `unanswered`
+(not stored).

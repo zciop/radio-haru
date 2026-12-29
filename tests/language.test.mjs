@@ -81,13 +81,20 @@ test('auto language switch: Korean line -> English caller -> English reply, trai
 
     const r2 = await collect(dj.stream({ callerId: caller, text: 'Tuesday was really rough', lang: 'ko' }))
     assert.match(r2.text, /That sounds heavy/)
+    // Memory Permission: the observation is held until the caller says yes.
+    assert.ok(!store.getMemory(caller).observations.includes('Tuesday was rough'))
+    const r2b = await collect(dj.stream({ callerId: caller, text: 'Yes', lang: 'ko' }))
+    assert.match(r2b.text, /keep that/i)
     assert.ok(store.getMemory(caller).observations.includes('Tuesday was rough'))
 
     const r3 = await collect(dj.stream({ callerId: caller, text: "I'll take a walk on Friday", lang: 'ko' }))
     assert.match(r3.text, /Take a walk on Friday/)
-    assert.match(r3.text, /I'll keep that/)
-    assert.equal(r3.meta.savedPromise.text, 'take a walk on Friday')
-    assert.equal(r3.meta.savedPromise.due_on, '2026-12-18')
+    assert.match(r3.text, /remember that/i)
+    assert.equal(store.getOpenPromise(caller), null)
+    const r3b = await collect(dj.stream({ callerId: caller, text: 'Yes', lang: 'ko' }))
+    assert.match(r3b.text, /I'll keep that/)
+    assert.equal(r3b.meta.savedPromise.text, 'take a walk on Friday')
+    assert.equal(r3b.meta.savedPromise.due_on, '2026-12-18')
     assert.ok(store.getMemory(caller).observations.includes('made a promise: take a walk on Friday'))
 
     const r4 = await collect(dj.stream({ callerId: caller, text: 'Play something upbeat', lang: 'ko' }))

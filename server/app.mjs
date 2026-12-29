@@ -123,6 +123,7 @@ export async function startServer({ env = process.env, llm: injectedLlm } = {}) 
           signatureRequired: config.requireTwilioSignature,
           publicDomain: config.publicDomain || null,
           silenceDelaysMs: config.silenceDelays,
+          callCap: { maxCallSeconds: config.maxCallSeconds, softWrapSeconds: config.softWrapSeconds },
         })
       }
 

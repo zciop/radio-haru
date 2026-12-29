@@ -101,21 +101,37 @@ test('HUD snapshot: memory, promises, language and countdown update live; Twilio
     assert.deepEqual(started.snapshot.memory.observations, [])
     assert.deepEqual(started.snapshot.promises, [])
 
-    // A promise is saved -> HUD shows the promise card and the observation immediately.
+    // A promise is held for Memory Permission -> the HUD shows the pending question, nothing is saved yet.
     const before = hud.msgs.length
     hud.send({ type: 'prompt', voicePrompt: '금요일에 산책할게요', last: true })
-    const reply = await hud.waitTurn(before)
-    assert.match(reply.text, /금요일에 산책하기/)
-    const ended = await hud.waitFor((m) => m.type === 'hud' && m.event === 'turn_ended', { from: before })
+    const ask = await hud.waitTurn(before)
+    assert.match(ask.text, /금요일에 산책하기/)
+    assert.match(ask.text, /기억해 둘까요/)
+    const pendingEnded = await hud.waitFor((m) => m.type === 'hud' && m.event === 'turn_ended', { from: before })
+    assert.equal(pendingEnded.snapshot.openPromise, null)
+    assert.deepEqual(pendingEnded.snapshot.promises, [])
+    assert.equal(pendingEnded.snapshot.pendingConsent.kind, 'promise')
+    assert.equal(pendingEnded.snapshot.pendingConsent.text, '금요일에 산책하기')
+    assert.deepEqual(pendingEnded.snapshot.consents, [])
+    const speaking = hud.msgs.slice(before).find((m) => m.type === 'hud' && m.event === 'haru_speaking')
+    assert.ok(speaking, 'a haru_speaking HUD event was emitted')
+
+    // The caller says yes -> saved; HUD shows the promise card, the consent chip and the decision log.
+    const beforeYes = hud.msgs.length
+    hud.send({ type: 'prompt', voicePrompt: '네', last: true })
+    const reply = await hud.waitTurn(beforeYes)
+    assert.match(reply.text, /기억하고 있을게요/)
+    const ended = await hud.waitFor((m) => m.type === 'hud' && m.event === 'turn_ended', { from: beforeYes })
     assert.equal(ended.snapshot.openPromise.text, '금요일에 산책하기')
     assert.equal(ended.snapshot.openPromise.status, 'open')
+    assert.equal(ended.snapshot.openPromise.consent, 'granted')
+    assert.equal(ended.snapshot.pendingConsent, null)
+    assert.equal(ended.snapshot.consents.at(-1).status, 'granted')
     assert.equal(ended.snapshot.promises.length, 1)
     assert.ok(ended.snapshot.memory.observations.some((o) => o.includes('금요일에 산책하기')))
     assert.deepEqual(ended.snapshot.memory.traits, { language: 'ko' })
     assert.equal(ended.snapshot.recovery.countdown.nextStage, 1)
     assert.equal(ended.snapshot.recovery.countdown.totalMs, 600)
-    const speaking = hud.msgs.slice(before).find((m) => m.type === 'hud' && m.event === 'haru_speaking')
-    assert.ok(speaking, 'a haru_speaking HUD event was emitted')
 
     // Misrecognition ladder: 1 -> 2 -> 3 without waiting for silence.
     const fromMis = hud.msgs.length
@@ -241,7 +257,7 @@ test('the simulator page ships the split HUD and the one-click two-call replay',
   await withServer({}, async (haru) => {
     const html = await (await fetch(`${haru.url}/`)).text()
     assert.match(html, /로컬 시뮬레이터|Live Call HUD/)
-    for (const needle of ['기억', 'MEMORY', '약속', 'PROMISES', '복구', 'RECOVERY 1→2→3', 'id="replayKo"', 'id="replayEn"', 'hud: \'1\'', 'id="langMeterText"', 'id="promises"', 'id="steps"']) {
+    for (const needle of ['기억', 'MEMORY', '약속', 'PROMISES', '복구', 'RECOVERY 1→2→3', 'id="replayKo"', 'id="replayEn"', 'hud: \'1\'', 'id="langMeterText"', 'id="promises"', 'id="steps"', 'id="consentBox"', 'MEMORY PERMISSION', '기억 허가 ✓', 'id="callCapText"', '통화 시간 캡']) {
       assert.ok(html.includes(needle), `simulator page is missing ${needle}`)
     }
   })
